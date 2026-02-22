@@ -30,7 +30,7 @@
 #define KC1_VER_MINOR 4
 #endif
 #ifndef KC1_VER_PATCH
-#define KC1_VER_PATCH 3
+#define KC1_VER_PATCH 4
 #endif
 #ifndef KC1_VER_HOTFIX
 #define KC1_VER_HOTFIX 0
@@ -320,6 +320,12 @@ static int16_t g_extMotorR = 0;				  // -1000..1000 (scaled from -1.0..1.0)
 static uint32_t g_lastExtCmdMs = 0;			  // Last EXT command timestamp for watchdog
 static const uint16_t EXT_WATCHDOG_MS = 5000; // Timeout before motors go to 0
 
+// External GPS heading state (API-provided heading from phone GPS)
+static float g_extHeadingDeg = 0.0f;				 // External heading value (0-360)
+static uint32_t g_lastExtHeadingMs = 0;				 // Timestamp of last external heading update
+static const uint16_t EXT_HEADING_TIMEOUT_MS = 2000; // Fallback to internal after 2s without update
+static bool g_extHeadingActive = false;				 // True when actively receiving external heading
+
 // Heading-hold state (always compiled)
 // BNO055 and heading-hold state
 static Adafruit_BNO055 g_bno = Adafruit_BNO055(55, 0x28);
@@ -514,10 +520,24 @@ static bool readGyroRateZ(float &rateOut)
 
 static bool readHeadingDeg(float &headingOut)
 {
+	// Check if external GPS heading is available and fresh
+	uint32_t now = millis();
+	if (g_extHeadingActive && (now - g_lastExtHeadingMs < EXT_HEADING_TIMEOUT_MS))
+	{
+		// Use external GPS-derived heading from phone
+		headingOut = g_extHeadingDeg;
+		return true;
+	}
+	else if (g_extHeadingActive)
+	{
+		// External heading timed out - switch back to internal
+		g_extHeadingActive = false;
+	}
+
+	// Fall through to internal BNO055 heading
 	if (!g_bnoOk)
 		return false;
 
-	uint32_t now = millis();
 	uint8_t headMode = ConfigStore::headingMode();
 
 	// Check calibration periodically (every 5 seconds)
@@ -1050,6 +1070,8 @@ static void cmdHelp()
 	Serial.println(F("  HEAD SET <deg> - set target to value"));
 	Serial.println(F("  HEAD TARGET - report current target"));
 	Serial.println(F("  HEAD RESET - force compass sensor reset"));
+	Serial.println(F("  HEAD EXT <deg> - use external GPS heading"));
+	Serial.println(F("  HEAD INT - switch back to internal heading"));
 	Serial.println(F("  EXT <L> <R> - API motor control (-1..1)"));
 	Serial.println(F("  RESET - disarm and neutral outputs"));
 }
@@ -1222,6 +1244,8 @@ static void processLine(char *line)
 				Serial.print(g_bnoOk ? 1 : 0);
 				Serial.print(F(" mode="));
 				Serial.print(ConfigStore::headingMode() == 1 ? F("IMU") : F("NDOF"));
+				Serial.print(F(" ext="));
+				Serial.print(g_extHeadingActive ? 1 : 0);
 				Serial.print(F(" sys="));
 				Serial.print(g_bnoSysStatus);
 				Serial.print(F(" gyro="));
@@ -1229,7 +1253,7 @@ static void processLine(char *line)
 				Serial.print(F(" mag="));
 				Serial.print(g_bnoCalibStatus);
 				float curH;
-				if (g_bnoOk && readHeadingDeg(curH))
+				if (readHeadingDeg(curH))
 				{
 					Serial.print(F(" cur="));
 					Serial.print(curH, 2);
@@ -1434,6 +1458,8 @@ static void processLine(char *line)
 			Serial.print(g_bnoOk ? 1 : 0);
 			Serial.print(F(" mode="));
 			Serial.print(ConfigStore::headingMode() == 1 ? F("IMU") : F("NDOF"));
+			Serial.print(F(" ext="));
+			Serial.print(g_extHeadingActive ? 1 : 0);
 			Serial.print(F(" sys="));
 			Serial.print(g_bnoSysStatus);
 			Serial.print(F(" gyro="));
@@ -1445,7 +1471,7 @@ static void processLine(char *line)
 			Serial.print(F(" lastMs="));
 			Serial.print(g_lastBnoReadMs);
 			float curH;
-			if (g_bnoOk && readHeadingDeg(curH))
+			if (readHeadingDeg(curH))
 			{
 				Serial.print(F(" cur="));
 				Serial.print(curH, 2);
@@ -1661,6 +1687,40 @@ static void processLine(char *line)
 			{
 				replyErr(F("no BNO055"));
 			}
+			return;
+		}
+		if (icmp(sub, "EXT") == 0)
+		{
+			// HEAD EXT <deg> - provide external GPS heading from phone
+			char *val = nextToken(cursor);
+			if (!val)
+			{
+				replyErr(F("need deg"));
+				return;
+			}
+			char *endp = nullptr;
+			double deg = strtod(val, &endp);
+			if (endp == val || (*endp != 0))
+			{
+				replyErr(F("bad number"));
+				return;
+			}
+			// Normalize to 0-360
+			while (deg >= 360.0)
+				deg -= 360.0;
+			while (deg < 0.0)
+				deg += 360.0;
+			g_extHeadingDeg = (float)deg;
+			g_lastExtHeadingMs = millis();
+			g_extHeadingActive = true;
+			replyOk();
+			return;
+		}
+		if (icmp(sub, "INT") == 0)
+		{
+			// HEAD INT - force switch back to internal heading
+			g_extHeadingActive = false;
+			replyOk();
 			return;
 		}
 		replyErr(F("bad HEAD sub"));

@@ -30,6 +30,8 @@ HEAD OFF
 HEAD SET <deg>
 HEAD TARGET
 HEAD RESET
+HEAD SRC
+HDGEXT <deg>
 EXT <left> <right>
 RESET
 ```
@@ -170,11 +172,12 @@ MOTORS cmdL=<int> cmdR=<int> usL=<int> usR=<int>
 ### TELEM HEADING
 
 ```
-HEADING bno=<0|1> mode=<NDOF|IMU> sys=<0-3> gyro=<0-3> mag=<0-3> fails=<uint> lastMs=<uint> [cur=<deg>] hold=<0|1> [tgt=<deg> err=<deg>]
+HEADING bno=<0|1> mode=<NDOF|IMU> ext=<0|1> sys=<0-3> gyro=<0-3> mag=<0-3> fails=<uint> lastMs=<uint> [cur=<deg>] hold=<0|1> [tgt=<deg> err=<deg>]
 ```
 
 - `bno`: 1 if BNO055 detected, 0 if not found
 - `mode`: Current heading mode - `NDOF` (hybrid gyro+mag) or `IMU` (gyro-only)
+- `ext`: 1 if external GPS heading is active (via HDGEXT command), 0 if using internal BNO055
 - `sys`: System/fusion calibration (0=uncalibrated, 1=low, 2=medium, 3=fully calibrated)
 - `gyro`: Gyroscope calibration (0-3). Critical for both modes.
 - `mag`: Magnetometer calibration (0-3). Used by NDOF mode for drift correction.
@@ -208,12 +211,49 @@ ALL mode=<DIS|NRM|AIR|HDG|EXT> armed=<0|1> hold=<0|1> bno=<0|1> fsHold=<0|1> yaw
 | HEAD SET <deg> | Normalize degree (wrap 0–360) and set target (resets integrator)        |
 | HEAD TARGET    | Report current target                                                   |
 | HEAD RESET     | Reinitialize BNO055 sensor (recovery from stuck/communication issues)   |
+| HEAD SRC       | Report current heading source (EXTERNAL or INTERNAL)                    |
 
 Errors:
 
 - `ERR: feature disabled` when `heading_hold_en=0`
 - `ERR: no heading` when IMU read fails
 - `ERR: bad number` when SET argument invalid
+
+## External GPS Heading (HDGEXT)
+
+| Command      | Effect                                                   |
+| ------------ | -------------------------------------------------------- |
+| HDGEXT <deg> | Set external GPS-derived heading (0-360°), overrides IMU |
+
+The `HDGEXT` command allows a phone or API client to provide GPS-derived heading values to override the internal magnetometer, which can be unreliable on water or in magnetically noisy environments.
+
+**Behavior:**
+
+- Accepts heading in degrees (0-360), automatically normalized
+- External heading has a 3-second timeout—if no update received, reverts to internal BNO055 heading
+- The heading hold PID uses the external heading when available
+- Send `HDGEXT -1` to explicitly disable external heading
+
+**Use Case:**
+
+When the kayak is moving, a phone app can calculate heading from GPS track and send it via `HDGEXT`. This provides accurate heading even when the magnetometer is confused by water movement or nearby metal.
+
+**Examples:**
+
+```
+> HDGEXT 45.5
+OK                    # External heading set to 45.5°
+> HEAD SRC
+HEADING SRC=EXTERNAL
+> TELEM HEADING
+HEADING bno=1 mode=NDOF ext=1 sys=2 gyro=3 mag=1 fails=0 lastMs=12345 cur=45.50 hold=0
+> HDGEXT -1
+OK                    # External heading disabled
+> HEAD SRC
+HEADING SRC=INTERNAL
+```
+
+**Note**: The `ext=1` field in TELEM HEADING indicates external heading is active. The `cur=` value reflects the external heading when active.
 
 ## EXT Commands (API Motor Control)
 

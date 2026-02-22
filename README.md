@@ -6,7 +6,7 @@
 
 > **Android App:** An Android companion app is available that allows you to monitor the controller status, configure parameters on the fly, and control the kayak directly from your phone. Link will be added later.
 
-API Version: **0.4.3.0**
+API Version: **0.4.4.0**
 
 Differential‑thrust kayak controller with Normal, Air, and dedicated Heading (compass) modes, runtime serial configuration/telemetry API, and safety‑first arming & failsafe behaviors.
 
@@ -104,6 +104,8 @@ HEAD ON
 HEAD OFF
 HEAD SET <deg>
 HEAD TARGET
+HEAD EXT <deg>
+HEAD INT
 RESET
 VERSION
 ```
@@ -116,7 +118,7 @@ Telemetry line formats (examples):
 - `STATUS mode=HDG armed=1 bno=1 fsHold=0 cmdL=300 cmdR=300 usL=1680 usR=1680`
 - `RC yawUs=1510 thrUs=1500 nUs=1000 aUs=1000 hUs=1000 yaw=20 thr=0 valid=1`
 - `MOTORS cmdL=... cmdR=... usL=... usR=...`
-- `HEADING bno=1 cur=123.45 hold=1 tgt=125.00 err=-1.55`
+- `HEADING bno=1 mode=NDOF ext=0 sys=2 gyro=3 mag=2 cur=123.45 hold=1 tgt=125.00 err=-1.55`
 - `ALL ...` (STATUS + RC + MOTORS + optional heading details consolidated)
 
 Heading mode / compass control:
@@ -125,6 +127,8 @@ Heading mode / compass control:
 - `HEAD OFF` leaves heading mode (returns to NORMAL, zero speed).
 - `HEAD SET <deg>` sets absolute target heading; resets PID integrator.
 - `HEAD TARGET` prints current heading target.
+- `HEAD EXT <deg>` provides external GPS-derived heading (0-360°) to override internal magnetometer; 2s timeout reverts to internal.
+- `HEAD INT` disables external heading and switches back to internal BNO055.
 
 Reset:
 
@@ -257,6 +261,16 @@ KC1 now uses a 4-part semantic version: MAJOR.MINOR.PATCH.HOTFIX
 Example progression: 0.3.1.0 (small enhancement) → 0.3.2.0 (another minor feature) → 0.3.2.1 (hotfix) → 0.4.0.0 (larger feature set) → 1.0.0.0 (stable milestone / external interface freeze candidate).
 
 ## CHANGELOG (abridged)
+
+### 0.4.4.0
+
+- **External GPS Heading Support**:
+  - Added `HEAD EXT <deg>` command to accept GPS-derived heading from phone/API clients
+  - Added `HEAD INT` command to force switch back to internal BNO055 heading
+  - External heading has 2-second timeout, automatically reverts to internal if no updates
+  - Added `ext=0|1` field to `TELEM HEADING` and `TELEM ALL` outputs indicating heading source
+  - Use case: Phone app can provide GPS track-based heading when magnetometer unreliable on water
+  - See [docs/serial_api.md](docs/serial_api.md) for full documentation
 
 ### 0.4.3.0
 
