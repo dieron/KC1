@@ -324,4 +324,4 @@ Potential future command groups: `CAL` (calibration), `LOG`, `PROFILE` (paramete
 
 ---
 
-KC1 Serial API v2 - Updated for firmware 0.4.0.0 with parameter schema validation and JSON export
+KC1 Serial API v2 - Updated for firmware 0.4.4.0 with external GPS heading support
