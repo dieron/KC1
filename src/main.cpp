@@ -30,7 +30,7 @@
 #define KC1_VER_MINOR 4
 #endif
 #ifndef KC1_VER_PATCH
-#define KC1_VER_PATCH 4
+#define KC1_VER_PATCH 5
 #endif
 #ifndef KC1_VER_HOTFIX
 #define KC1_VER_HOTFIX 0
@@ -532,6 +532,7 @@ static bool readHeadingDeg(float &headingOut)
 	{
 		// External heading timed out - switch back to internal
 		g_extHeadingActive = false;
+		Serial.println(F("WARN: GPS heading timeout, reverting to BNO055"));
 	}
 
 	// Fall through to internal BNO055 heading
@@ -761,7 +762,10 @@ static float headingPidStep(float errDeg, float dtSec)
 
 static void applyHeadingHoldIfNeeded(int16_t &cmdL, int16_t &cmdR)
 {
-	if (!g_headingHoldActive || !g_bnoOk)
+	if (!g_headingHoldActive)
+		return;
+	// Allow heading hold with GPS-only source; BNO055 only required when no external heading
+	if (!g_bnoOk && !g_extHeadingActive)
 		return;
 	// Preserve base (pre-correction) commands so we can restore them when error is small
 	int16_t baseL = cmdL;
@@ -1605,7 +1609,7 @@ static void processLine(char *line)
 				g_headingModeSpeed = baseSpeed;
 			}
 			float h;
-			if (g_bnoOk && readHeadingDeg(h))
+			if (readHeadingDeg(h))
 			{
 				g_headingTargetDeg = h;
 				g_headingHoldActive = true;

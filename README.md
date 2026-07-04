@@ -262,6 +262,14 @@ Example progression: 0.3.1.0 (small enhancement) → 0.3.2.0 (another minor feat
 
 ## CHANGELOG (abridged)
 
+### 0.4.5.0
+
+- **GPS-Only Heading Hold** (fixes blocking of external heading by BNO055 state):
+  - `HEAD ON` no longer requires `g_bnoOk` — GPS heading alone is sufficient to enter heading hold mode
+  - `applyHeadingHoldIfNeeded` no longer bails when BNO055 is unavailable if GPS heading is active
+  - Serial warning emitted on GPS heading timeout: `WARN: GPS heading timeout, reverting to BNO055`
+  - BNO055 is still used as fallback when no GPS heading is active
+
 ### 0.4.4.0
 
 - **External GPS Heading Support**:

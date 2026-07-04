@@ -230,13 +230,14 @@ The `HDGEXT` command allows a phone or API client to provide GPS-derived heading
 **Behavior:**
 
 - Accepts heading in degrees (0-360), automatically normalized
-- External heading has a 3-second timeout—if no update received, reverts to internal BNO055 heading
+- External heading has a 2-second timeout—if no update received, reverts to internal BNO055 heading and emits `WARN: GPS heading timeout, reverting to BNO055` on serial
 - The heading hold PID uses the external heading when available
+- **BNO055 is not required when GPS heading is active** — `HEAD ON` and heading corrections work with GPS as the sole heading source
 - Send `HDGEXT -1` to explicitly disable external heading
 
 **Use Case:**
 
-When the kayak is moving, a phone app can calculate heading from GPS track and send it via `HDGEXT`. This provides accurate heading even when the magnetometer is confused by water movement or nearby metal.
+When the kayak is moving, a phone app can calculate heading from GPS track and send it via `HDGEXT`. This provides accurate heading even when the magnetometer is confused by water movement or nearby metal. GPS heading works even if the BNO055 is absent or uncalibrated.
 
 **Examples:**
 
@@ -324,4 +325,4 @@ Potential future command groups: `CAL` (calibration), `LOG`, `PROFILE` (paramete
 
 ---
 
-KC1 Serial API v2 - Updated for firmware 0.4.4.0 with external GPS heading support
+KC1 Serial API v2 - Updated for firmware 0.4.5.0 with GPS-only heading hold support
