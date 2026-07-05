@@ -1,4 +1,4 @@
-# KC1 Serial Configuration & Telemetry API (v2)
+# KC1 Serial Configuration & Telemetry API (v3 / KC2)
 
 Baud: 9600 8N1
 Line endings: LF or CRLF (both terminate). Prompt: `>` after each processed line.
@@ -8,6 +8,21 @@ Responses:
 
 - Success (state change or info): Specific line or `OK`
 - Error: `ERR: <reason>` (generic reasons: `unknown`, `missing`, `bad number`, `feature disabled`)
+- Asynchronous notices (may appear between responses): `WARN gps_lost`, `WARN hdg_lost`, `INFO gps_ok`, `INFO hdg_ok`
+
+## Changed in KC2 (firmware 0.5.0.0)
+
+- **`HDGEXT <deg>` is now actually implemented** (it was documented but missing from the parser in 0.4.x, so external GPS heading never worked). Negative value disables. `HEAD EXT <deg>` is an alias with the same semantics.
+- **Magnetometer support removed.** The BNO055 always runs IMUPLUS (gyro+accel). Absolute reference comes from the external GPS course. `compass_correction_deg` removed.
+- **`heading_mode` redefined**: 0 = FUSION (gyro integration + GPS drift correction, default), 1 = GYRO only, 2 = GPS raw.
+- New params `hdg_ext_timeout_ms` (default 3000, replaces the hardcoded 2 s timeout) and `hdg_gps_blend`.
+- Removed params: `head_boost_trigger_mult`, `head_max_boost` (adaptive boost removed), `compass_correction_deg`.
+- Fixed `speed_high_frac` bug: the threshold was misread 1000x too small, so the high-speed one-sided yaw strategy was active at almost any speed.
+- PID derivative now uses the gyro rate directly (smooth at 50 Hz); PID terms are reported in telemetry.
+- New `TELEM STREAM <ms>` compact auto-telemetry for tuning-session logging.
+- `TELEM HEADING` format changed (see below); `sys=`/`mag=` calibration fields dropped.
+- On loss of every heading source during hold, motor outputs are **frozen** (boat continues roughly straight) instead of jumping to another heading source; hold resumes automatically when a source returns.
+- **EEPROM config version bumped to v5: flashing 0.5.x over 0.4.x resets all parameters to defaults.** Save your current config to an app bank first and re-apply after flashing.
 
 ## Command Summary
 
@@ -25,12 +40,15 @@ TELEM RC
 TELEM MOTORS
 TELEM HEADING
 TELEM ALL
+TELEM STREAM <ms>
 HEAD ON
 HEAD OFF
 HEAD SET <deg>
 HEAD TARGET
 HEAD RESET
 HEAD SRC
+HEAD EXT <deg>
+HEAD INT
 HDGEXT <deg>
 EXT <left> <right>
 RESET
@@ -41,12 +59,12 @@ RESET
 Returns firmware version, optional git hash, and build date/time:
 
 ```
-VERSION api=0.4.0.0 git=6c61ac7 build=Oct  3 2025T12:34:56
+VERSION api=0.5.0.0 git=6c61ac7 build=Jul  5 2026T12:34:56
 ```
 
 ## Configuration Parameters
 
-All parameters now have schema metadata including min/max bounds, step size, units, and descriptions. `CFG SET` automatically clamps values to valid ranges and quantizes to step increments.
+All parameters have schema metadata including min/max bounds, step size, units, and descriptions. `CFG SET` automatically clamps values to valid ranges and quantizes to step increments.
 
 ### Parameter Schema Discovery
 
@@ -64,51 +82,39 @@ JSON format returns an array of objects with fields: `name`, `type`, `min`, `max
 
 ### Complete Parameter List
 
-Names correspond exactly to internal storage fields (snake_case). All parameters now enforce schema constraints.
+Names correspond exactly to internal storage fields (snake_case). All parameters enforce schema constraints.
 
-| Name                    | Type | Min  | Max    | Step | Default | Description                                            |
-| ----------------------- | ---- | ---- | ------ | ---- | ------- | ------------------------------------------------------ |
-| reverse_left            | U8   | 0    | 1      | 1    | 0       | Invert left motor output sign                          |
-| reverse_right           | U8   | 0    | 1      | 1    | 0       | Invert right motor output sign                         |
-| motor_expo_l            | U16  | 0    | 1000   | 1    | 400     | Expo shaping left motor (0 linear)                     |
-| motor_expo_r            | U16  | 0    | 1000   | 1    | 400     | Expo shaping right motor                               |
-| heading_hold_en         | U8   | 0    | 1      | 1    | 1       | Master enable for heading hold feature                 |
-| heading_mode            | U8   | 0    | 1      | 1    | 0       | 0=NDOF hybrid (gyro+mag), 1=IMUPLUS (gyro-only)        |
-| compass_correction_deg  | I16  | 0    | 359    | 1    | 0       | Compass mounting correction in degrees                 |
-| heading_deadband_deg    | F32  | 0.0  | 30.0   | 0.1  | 5.0     | Error band disabling corrections / bleeding integrator |
-| head_kp                 | F32  | 0.0  | 10.0   | 0.05 | 3.5     | Proportional gain deg -> command units                 |
-| head_ki                 | F32  | 0.0  | 2.0    | 0.01 | 0.05    | Integral gain deg\*s -> command                        |
-| head_kd                 | F32  | 0.0  | 5.0    | 0.01 | 0.8     | Derivative gain deg/s -> command                       |
-| head_cmd_max            | F32  | 50.0 | 1000.0 | 5.0  | 400.0   | Absolute clamp on PID output (command units)           |
-| speed_zero_thresh       | U16  | 0    | 200    | 1    | 50      | Avg cmd below => treat as stationary                   |
-| speed_high_frac         | F32  | 0.0  | 1.0    | 0.01 | 0.80    | Fraction of full output considered "high speed"        |
-| spin_cmd_min            | U16  | 0    | 1000   | 1    | 180     | Minimum spin command magnitude at rest                 |
-| spin_cmd_max            | U16  | 0    | 1000   | 1    | 700     | Maximum spin command magnitude at rest                 |
-| failsafe_stuck_thr      | U8   | 0    | 1      | 1    | 1       | Enable stuck-signal neutral hold heuristic             |
-| stuck_delta_us          | U16  | 0    | 50     | 1    | 1       | Max pulse width delta to count as unchanged            |
-| stuck_cycles            | U16  | 1    | 1000   | 1    | 75      | Consecutive stable cycles to trigger hold              |
-| dead_center             | I16  | 0    | 500    | 1    | 50      | Stick deadband in command units                        |
-| stale_timeout_ms        | U16  | 20   | 2000   | 10   | 100     | Channel stale threshold (ms)                           |
-| air_gain_per_cycle      | I16  | 0    | 200    | 1    | 40      | Air mode setpoint increment scale                      |
-| hdg_gain_per_cycle      | I16  | 0    | 200    | 1    | 15      | Heading mode forward speed increment scale             |
-| head_boost_trigger_mult | F32  | 1.0  | 5.0    | 0.1  | 2.0     | Boost trigger x deadband                               |
-| head_max_boost          | F32  | 1.0  | 2.0    | 0.01 | 1.35    | Max boost multiplier                                   |
-| motor_start_us_l        | U16  | 0    | 200    | 1    | 0       | Motor start offset left (µs equiv)                     |
-| motor_start_us_r        | U16  | 0    | 200    | 1    | 0       | Motor start offset right (µs equiv)                    |
-| motor_scale_l           | F32  | 0.5  | 1.5    | 0.01 | 1.0     | Motor scale factor left                                |
-| motor_scale_r           | F32  | 0.5  | 1.5    | 0.01 | 1.0     | Motor scale factor right                               |
-| motor_start_region      | U16  | 0    | 400    | 1    | 150     | Start region threshold                                 |
-
-Example LIST output snippet:
-
-```
-reverse_left=0
-reverse_right=0
-motor_expo_l=400
-motor_expo_r=400
-heading_hold_en=1
-... (remaining)
-```
+| Name                 | Type | Min  | Max    | Step | Default | Description                                            |
+| -------------------- | ---- | ---- | ------ | ---- | ------- | ------------------------------------------------------ |
+| reverse_left         | U8   | 0    | 1      | 1    | 0       | Invert left motor output sign                          |
+| reverse_right        | U8   | 0    | 1      | 1    | 0       | Invert right motor output sign                         |
+| motor_expo_l         | U16  | 0    | 1000   | 1    | 400     | Expo shaping left motor (0 linear)                     |
+| motor_expo_r         | U16  | 0    | 1000   | 1    | 400     | Expo shaping right motor                               |
+| heading_hold_en      | U8   | 0    | 1      | 1    | 1       | Master enable for heading hold feature                 |
+| heading_mode         | U8   | 0    | 2      | 1    | 0       | 0=FUSION (gyro+GPS), 1=GYRO only, 2=GPS raw            |
+| heading_deadband_deg | F32  | 0.0  | 30.0   | 0.1  | 5.0     | Error band disabling corrections / bleeding integrator |
+| head_kp              | F32  | 0.0  | 10.0   | 0.05 | 3.5     | Proportional gain deg -> command units                 |
+| head_ki              | F32  | 0.0  | 2.0    | 0.01 | 0.05    | Integral gain deg\*s -> command                        |
+| head_kd              | F32  | 0.0  | 5.0    | 0.01 | 0.8     | Derivative gain deg/s -> command                       |
+| head_cmd_max         | F32  | 50.0 | 1000.0 | 5.0  | 400.0   | Absolute clamp on PID output (command units)           |
+| speed_zero_thresh    | U16  | 0    | 200    | 1    | 50      | Avg cmd below => treat as stationary                   |
+| speed_high_frac      | F32  | 0.0  | 1.0    | 0.01 | 0.80    | Fraction of full output considered "high speed"        |
+| spin_cmd_min         | U16  | 0    | 1000   | 1    | 180     | Minimum spin command magnitude at rest                 |
+| spin_cmd_max         | U16  | 0    | 1000   | 1    | 700     | Maximum spin command magnitude at rest                 |
+| failsafe_stuck_thr   | U8   | 0    | 1      | 1    | 1       | Enable stuck-signal neutral hold heuristic             |
+| stuck_delta_us       | U16  | 0    | 50     | 1    | 1       | Max pulse width delta to count as unchanged            |
+| stuck_cycles         | U16  | 1    | 1000   | 1    | 75      | Consecutive stable cycles to trigger hold              |
+| dead_center          | I16  | 0    | 500    | 1    | 50      | Stick deadband in command units                        |
+| stale_timeout_ms     | U16  | 20   | 2000   | 10   | 100     | Channel stale threshold (ms)                           |
+| air_gain_per_cycle   | I16  | 0    | 200    | 1    | 40      | Air mode setpoint increment scale                      |
+| hdg_gain_per_cycle   | I16  | 0    | 200    | 1    | 15      | Heading mode forward speed increment scale             |
+| motor_start_us_l     | U16  | 0    | 200    | 1    | 0       | Motor start offset left (µs equiv)                     |
+| motor_start_us_r     | U16  | 0    | 200    | 1    | 0       | Motor start offset right (µs equiv)                    |
+| motor_scale_l        | F32  | 0.5  | 1.5    | 0.01 | 1.0     | Motor scale factor left                                |
+| motor_scale_r        | F32  | 0.5  | 1.5    | 0.01 | 1.0     | Motor scale factor right                               |
+| motor_start_region   | U16  | 0    | 400    | 1    | 150     | Start region threshold                                 |
+| hdg_ext_timeout_ms   | U16  | 500  | 10000  | 100  | 3000    | External GPS heading freshness timeout (ms)            |
+| hdg_gps_blend        | F32  | 0.0  | 1.0    | 0.01 | 0.20    | Fraction of gyro->GPS error corrected per GPS sample   |
 
 ### CFG GET
 
@@ -131,13 +137,23 @@ Value is automatically clamped to schema min/max bounds and quantized to step in
 - RESET: Restores all parameters to compiled defaults and persists (reply `OK`).
 - SAVE: Forces EEPROM write of any pending change (usually unnecessary because SET auto-saves).
 
+## Heading Sources (heading_mode)
+
+The magnetometer is never used (too disturbed by motor current). Set via `CFG SET heading_mode <0|1|2>`:
+
+- **Mode 0 (FUSION, default)**: BNO055 gyro is integrated at 50 Hz for a smooth, fast heading. Each fresh external GPS course (`HDGEXT`) pulls the gyro heading toward it by `hdg_gps_blend` (default 20% of the difference per sample), removing gyro drift. Blending is skipped while turning faster than 10°/s because the GPS course lags the bow. On the first GPS fix the gyro heading snaps to the GPS course; if hold is active the target is shifted by the same delta so motors don't jump.
+- **Mode 1 (GYRO)**: Gyro integration only. Immune to everything but drifts ~1-2°/min. External heading is ignored for fusion (still used as fallback if the gyro dies).
+- **Mode 2 (GPS)**: Raw external heading only, held between ~1 Hz updates. Mostly for A/B testing and BNO-less operation.
+
+Effective source is reported as `src=` in telemetry: `0=FUSION 1=GYRO 2=GPS 3=NONE`. When the BNO055 is absent/dead, the source automatically falls back to GPS raw; when GPS is stale in FUSION mode, it falls back to GYRO with a one-shot `WARN gps_lost` (and `INFO gps_ok` on return).
+
+**Loss of all sources during hold**: motor outputs are frozen at their last values (boat continues roughly straight), `WARN hdg_lost` is emitted once, and hold resumes automatically (`INFO hdg_ok`) when a source returns.
+
 ## Telemetry
 
-All telemetry commands return a single line except `TELEM ALL` (single line aggregate too). Keys are fixed, order stable.
+All telemetry commands return a single line. Keys are fixed, order stable.
 
 ### TELEM STATUS
-
-Format:
 
 ```
 STATUS mode=<DIS|NRM|AIR|HDG|EXT> armed=<0|1> bno=<0|1> fsHold=<0|1> cmdL=<int> cmdR=<int> usL=<int> usR=<int>
@@ -172,25 +188,19 @@ MOTORS cmdL=<int> cmdR=<int> usL=<int> usR=<int>
 ### TELEM HEADING
 
 ```
-HEADING bno=<0|1> mode=<NDOF|IMU> ext=<0|1> sys=<0-3> gyro=<0-3> mag=<0-3> fails=<uint> lastMs=<uint> [cur=<deg>] hold=<0|1> [tgt=<deg> err=<deg>]
+HEADING src=<0-3> bno=<0|1> gyro=<0-3> ext=<0|1> age=<ms|-1> fails=<uint> [cur=<deg>] hold=<0|1> [tgt=<deg> err=<deg> p=<int> i=<int> d=<int> y=<int>]
 ```
 
+- `src`: Effective heading source: 0=FUSION, 1=GYRO, 2=GPS, 3=NONE
 - `bno`: 1 if BNO055 detected, 0 if not found
-- `mode`: Current heading mode - `NDOF` (hybrid gyro+mag) or `IMU` (gyro-only)
-- `ext`: 1 if external GPS heading is active (via HDGEXT command), 0 if using internal BNO055
-- `sys`: System/fusion calibration (0=uncalibrated, 1=low, 2=medium, 3=fully calibrated)
-- `gyro`: Gyroscope calibration (0-3). Critical for both modes.
-- `mag`: Magnetometer calibration (0-3). Used by NDOF mode for drift correction.
-- `fails`: Consecutive read failure count (0=healthy, >0 indicates communication issues)
-- `lastMs`: Milliseconds since boot of last successful heading read
-- `cur`: Current corrected heading in degrees (0-360), only when valid reading available
+- `gyro`: Gyroscope calibration (0-3)
+- `ext`: 1 if external GPS heading is active (fresh HDGEXT), 0 otherwise
+- `age`: Milliseconds since the last HDGEXT update (-1 if never received)
+- `fails`: Consecutive gyro read failure count (0=healthy)
+- `cur`: Current heading in degrees (0-360), only when a source is valid
 - `hold`: 1 if heading hold active, 0 if inactive
 - `tgt`, `err`: Target heading and error in degrees, only when hold active
-
-**Heading Modes** (set via `CFG SET heading_mode <0|1>`):
-
-- **Mode 0 (NDOF)**: Hybrid approach - uses gyro for smooth tracking, periodically corrects drift using magnetometer when conditions are favorable (low rotation, good mag calibration). Best absolute accuracy, resistant to magnetic interference during active use.
-- **Mode 1 (IMUPLUS)**: Gyro-only heading. Immune to magnetic interference but drifts ~1-2°/min. Good for short sessions where you adjust target heading periodically.
+- `p`, `i`, `d`, `y`: PID term contributions and clamped output in command units (rounded), only when hold active
 
 ### TELEM ALL
 
@@ -200,66 +210,81 @@ Combines STATUS, RC, MOTORS, HEADING into one line:
 ALL mode=<DIS|NRM|AIR|HDG|EXT> armed=<0|1> hold=<0|1> bno=<0|1> fsHold=<0|1> yawUs=<us> thrUs=<us> nUs=<us> aUs=<us> hUs=<us> yaw=<-1000..1000> thr=<-1000..1000> cmdL=<int> cmdR=<int> usL=<int> usR=<int> [curH=<deg> [tgtH=<deg> errH=<deg>]]
 ```
 
-**Note**: The compact `ALL` format does not include the new calibration or mode fields. Use `TELEM HEADING` for full diagnostic information.
+`curH` is present whenever any heading source is valid (including GPS-only without a BNO055). Use `TELEM HEADING` for full diagnostics.
+
+### TELEM STREAM (tuning log auto-stream)
+
+```
+TELEM STREAM <ms>
+OK
+```
+
+- `<ms>` 100-2000 enables a compact `HDG` line every `<ms>` milliseconds; `0` disables. Off at boot (not persisted).
+- Stream line format (~70 bytes):
+
+```
+HDG s=<0-3> h=<deg|-1> t=<deg> e=<deg> p=<int> i=<int> d=<int> y=<int> L=<int> R=<int>
+```
+
+`s`=source, `h`=current heading (-1 when invalid), `t`=target, `e`=error, `p/i/d/y`=PID terms and output, `L/R`=motor commands. Together with the phone app's telemetry log this reconstructs a full tuning session. Keep `TELEM ALL` polling at ≥500 ms while streaming at 500 ms to stay inside the 9600-baud budget.
 
 ## Heading Commands
 
-| Command        | Effect                                                                  |
-| -------------- | ----------------------------------------------------------------------- |
-| HEAD ON        | Enable hold if feature & IMU present; capture current heading as target |
-| HEAD OFF       | Disable hold (target retained)                                          |
-| HEAD SET <deg> | Normalize degree (wrap 0–360) and set target (resets integrator)        |
-| HEAD TARGET    | Report current target                                                   |
-| HEAD RESET     | Reinitialize BNO055 sensor (recovery from stuck/communication issues)   |
-| HEAD SRC       | Report current heading source (EXTERNAL or INTERNAL)                    |
+| Command        | Effect                                                                   |
+| -------------- | ------------------------------------------------------------------------ |
+| HEAD ON        | Enable hold if a heading source is valid; capture current heading target |
+| HEAD OFF       | Disable hold (target retained)                                           |
+| HEAD SET <deg> | Normalize degree (wrap 0-360) and set target (resets integrator)         |
+| HEAD TARGET    | Report current target                                                    |
+| HEAD RESET     | Reinitialize BNO055 sensor (recovery from stuck/communication issues)    |
+| HEAD SRC       | Report current heading source (EXTERNAL or INTERNAL)                     |
+| HEAD EXT <deg> | Alias of HDGEXT (negative disables)                                      |
+| HEAD INT       | Disable external heading (same as HDGEXT -1)                             |
 
 Errors:
 
 - `ERR: feature disabled` when `heading_hold_en=0`
-- `ERR: no heading` when IMU read fails
+- `ERR: not armed` when disarmed
+- `ERR: no heading` when no heading source is valid
 - `ERR: bad number` when SET argument invalid
 
 ## External GPS Heading (HDGEXT)
 
-| Command      | Effect                                                   |
-| ------------ | -------------------------------------------------------- |
-| HDGEXT <deg> | Set external GPS-derived heading (0-360°), overrides IMU |
+| Command      | Effect                                                        |
+| ------------ | ------------------------------------------------------------- |
+| HDGEXT <deg> | Set external GPS-derived heading (0-360°); negative disables  |
 
-The `HDGEXT` command allows a phone or API client to provide GPS-derived heading values to override the internal magnetometer, which can be unreliable on water or in magnetically noisy environments.
+The `HDGEXT` command lets a phone or API client provide GPS course-over-ground as the absolute heading reference.
 
 **Behavior:**
 
-- Accepts heading in degrees (0-360), automatically normalized
-- External heading has a 2-second timeout—if no update received, reverts to internal BNO055 heading and emits `WARN: GPS heading timeout, reverting to BNO055` on serial
-- The heading hold PID uses the external heading when available
-- **BNO055 is not required when GPS heading is active** — `HEAD ON` and heading corrections work with GPS as the sole heading source
-- Send `HDGEXT -1` to explicitly disable external heading
-
-**Use Case:**
-
-When the kayak is moving, a phone app can calculate heading from GPS track and send it via `HDGEXT`. This provides accurate heading even when the magnetometer is confused by water movement or nearby metal. GPS heading works even if the BNO055 is absent or uncalibrated.
+- Accepts heading in degrees (0-360), automatically normalized; **any negative value disables** external heading
+- Freshness timeout is `hdg_ext_timeout_ms` (default 3000 ms). On expiry the firmware emits `WARN gps_lost` and continues on the gyro (FUSION/GYRO) or freezes outputs (GPS mode / no BNO055)
+- `INFO gps_ok` is emitted when external heading (re)activates
+- In FUSION mode each fresh value nudges the gyro heading by `hdg_gps_blend`; in GPS mode it is used directly
+- **BNO055 is not required** — `HEAD ON` and heading corrections work with GPS as the sole heading source
+- Recommended update rate: ~1 Hz while the kayak is moving
 
 **Examples:**
 
 ```
 > HDGEXT 45.5
-OK                    # External heading set to 45.5°
+INFO gps_ok
+OK
 > HEAD SRC
 HEADING SRC=EXTERNAL
 > TELEM HEADING
-HEADING bno=1 mode=NDOF ext=1 sys=2 gyro=3 mag=1 fails=0 lastMs=12345 cur=45.50 hold=0
+HEADING src=0 bno=1 gyro=3 ext=1 age=210 fails=0 cur=45.50 hold=0
 > HDGEXT -1
-OK                    # External heading disabled
+OK
 > HEAD SRC
 HEADING SRC=INTERNAL
 ```
 
-**Note**: The `ext=1` field in TELEM HEADING indicates external heading is active. The `cur=` value reflects the external heading when active.
-
 ## EXT Commands (API Motor Control)
 
-| Command            | Effect                                                                        |
-| ------------------ | ----------------------------------------------------------------------------- |
+| Command            | Effect                                                                         |
+| ------------------ | ------------------------------------------------------------------------------ |
 | EXT <left> <right> | Set motor values directly (-1.0 to 1.0 floats); auto-arms and enters EXT mode |
 
 The `EXT` command provides direct API control of motor outputs, useful for phone/Bluetooth control.
@@ -293,23 +318,21 @@ OK                    # Disarm and exit EXT mode
 
 ```
 > version
-VERSION api=0.4.0.0 git=6c61ac7 build=Oct  3 2025T12:34:56
+VERSION api=0.5.0.0 git=6c61ac7 build=Jul  5 2026T12:34:56
 > cfg meta head_kp
 META head_kp type=F32 def=3.5000 min=0.0000 max=10.0000 step=0.0500 units= desc="Heading PID gain"
 > cfg set head_kp 4.0
 OK head_kp=4.0000
-> cfg meta json
-[{"name":"reverse_left","type":"U8","min":0.0000,"max":1.0000,"step":1.0000,"default":0.0000,"units":"bool","desc":"Invert motor direction"},...]
 > head on
 HEAD MODE ON tgt=42.15
 > telem heading
-HEADING bno=1 cal=2 fails=0 lastMs=45320 cur=42.15 hold=1 tgt=42.15 err=0.00
-> head set 90
-HEAD TARGET=90.00
-> telem heading
-HEADING bno=1 cal=2 fails=0 lastMs=47850 cur=42.30 hold=1 tgt=90.00 err=47.70
-> telem all
-ALL mode=HDG armed=1 hold=1 bno=1 fsHold=0 yawUs=1496 thrUs=1502 nUs=1000 aUs=1900 hUs=1010 yaw=0 thr=0 cmdL=0 cmdR=0 usL=1500 usR=1500 curH=42.3 tgtH=90.0 errH=47.7
+HEADING src=1 bno=1 gyro=3 ext=0 age=-1 fails=0 cur=42.15 hold=1 tgt=42.15 err=0.00 p=0 i=0 d=0 y=0
+> telem stream 500
+OK
+HDG s=0 h=42.3 t=90.0 e=47.7 p=166 i=3 d=-12 y=157 L=420 R=180
+HDG s=0 h=44.1 t=90.0 e=45.9 p=160 i=5 d=-14 y=151 L=418 R=182
+> telem stream 0
+OK
 ```
 
 ## Implementation Notes
@@ -317,12 +340,8 @@ ALL mode=HDG armed=1 hold=1 bno=1 fsHold=0 yawUs=1496 thrUs=1502 nUs=1000 aUs=19
 - Parser runs every loop; non-blocking buffered line input (64 bytes max).
 - Backspace not currently implemented (simple append/terminate model); send a newline to reset buffer.
 - `CFG SET` triggers immediate EEPROM write only when the value actually changes.
-- Use modest polling (≤10 Hz) for `TELEM ALL` to conserve bandwidth.
-
-## Future
-
-Potential future command groups: `CAL` (calibration), `LOG`, `PROFILE` (parameter sets).
+- Serial budget at 9600 baud is ~960 bytes/s. `TELEM ALL` responses are ~200 bytes; poll at ≤2.5 Hz, and at ≤2 Hz while `TELEM STREAM` is active.
 
 ---
 
-KC1 Serial API v2 - Updated for firmware 0.4.5.0 with GPS-only heading hold support
+KC1 Serial API v3 - Updated for firmware 0.5.0.0 (KC2: GPS/gyro fusion heading, HDGEXT implemented, TELEM STREAM)

@@ -93,10 +93,6 @@ public:
 	static int16_t airGainPerCycle() { return _data.airGainPerCycle; }
 	// Heading mode incremental speed gain per loop at full stick deflection (command units per 20 ms).
 	static int16_t hdgGainPerCycle() { return _data.hdgGainPerCycle; }
-	// Adaptive heading boost: multiplier applied to heading deadband to start linear boost ramp (e.g. 2.0 => start at 2x deadband)
-	static float headBoostTriggerMult() { return _data.headBoostTriggerMult; }
-	// Adaptive heading boost maximum multiplier (1.0 = no boost, 1.35 = +35% authority at large errors)
-	static float headMaxBoost() { return _data.headMaxBoost; }
 	// Motor start offset microseconds (applied symmetrically for small |cmd| just above zero)
 	static uint16_t motorStartUsL() { return _data.motorStartUsL; }
 	static uint16_t motorStartUsR() { return _data.motorStartUsR; }
@@ -105,10 +101,12 @@ public:
 	static float motorScaleR() { return _data.motorScaleR; }
 	// Command-domain magnitude threshold under which start offset is applied
 	static uint16_t motorStartRegion() { return _data.motorStartRegion; }
-	// Compass mounting correction in degrees (0..359). Added to raw BNO055 reading to correct for physical orientation.
-	static int16_t compassCorrectionDeg() { return _data.compassCorrectionDeg; }
-	// Heading mode: 0 = NDOF hybrid (mag-corrected gyro), 1 = IMUPLUS (gyro-only, drifts)
+	// Heading source mode: 0 = FUSION (gyro + GPS drift correction), 1 = GYRO only, 2 = GPS raw
 	static uint8_t headingMode() { return _data.headingMode; }
+	// External GPS heading freshness timeout (ms). Older external headings are discarded.
+	static uint16_t hdgExtTimeoutMs() { return _data.hdgExtTimeoutMs; }
+	// Fraction of gyro->GPS heading error corrected per new GPS sample in FUSION mode (0..1).
+	static float hdgGpsBlend() { return _data.hdgGpsBlend; }
 
 private:
 	struct ConfigData
@@ -134,15 +132,14 @@ private:
 		uint16_t staleTimeoutMs;	  // ms since last edge before channel invalid
 		int16_t airGainPerCycle;	  // Air mode setpoint increment at full stick per loop
 		int16_t hdgGainPerCycle;	  // Heading mode forward speed increment at full stick per loop
-		float headBoostTriggerMult;	  // Multiplier of deadband where boost begins (e.g. 2.0)
-		float headMaxBoost;			  // Maximum adaptive boost multiplier (>=1.0)
 		uint16_t motorStartUsL;		  // Start offset left (µs)
 		uint16_t motorStartUsR;		  // Start offset right (µs)
 		float motorScaleL;			  // Scale factor left
 		float motorScaleR;			  // Scale factor right
 		uint16_t motorStartRegion;	  // Command magnitude threshold for start offset (e.g. 150)
-		int16_t compassCorrectionDeg; // 0..359 compass mounting correction degrees (ADDED AT END for EEPROM compatibility)
-		uint8_t headingMode;		  // 0 = NDOF hybrid (default), 1 = IMUPLUS gyro-only
+		uint8_t headingMode;		  // 0 = FUSION (gyro+GPS), 1 = GYRO only, 2 = GPS raw
+		uint16_t hdgExtTimeoutMs;	  // external GPS heading freshness timeout (ms)
+		float hdgGpsBlend;			  // fraction of gyro->GPS error corrected per GPS sample
 	};
 	struct Entry
 	{

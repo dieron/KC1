@@ -1,5 +1,10 @@
 # Compass Correction Setup Guide
 
+> **OBSOLETE as of KC2 / firmware 0.5.0.0.** The magnetometer path and the
+> `compass_correction_deg` parameter were removed; absolute heading now comes
+> from the external GPS course (see `docs/serial_api.md`, Heading Sources).
+> Kept for historical reference only.
+
 ## Overview
 
 The `compass_correction_deg` parameter allows you to correct the heading reading based on how your BNO055 compass is physically mounted in your kayak. This ensures the heading display in your client matches the actual direction your kayak is pointing.

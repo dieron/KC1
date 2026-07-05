@@ -27,10 +27,10 @@
 #define KC1_VER_MAJOR 0
 #endif
 #ifndef KC1_VER_MINOR
-#define KC1_VER_MINOR 4
+#define KC1_VER_MINOR 5
 #endif
 #ifndef KC1_VER_PATCH
-#define KC1_VER_PATCH 5
+#define KC1_VER_PATCH 0
 #endif
 #ifndef KC1_VER_HOTFIX
 #define KC1_VER_HOTFIX 0
@@ -321,17 +321,24 @@ static uint32_t g_lastExtCmdMs = 0;			  // Last EXT command timestamp for watchd
 static const uint16_t EXT_WATCHDOG_MS = 5000; // Timeout before motors go to 0
 
 // External GPS heading state (API-provided heading from phone GPS)
-static float g_extHeadingDeg = 0.0f;				 // External heading value (0-360)
-static uint32_t g_lastExtHeadingMs = 0;				 // Timestamp of last external heading update
-static const uint16_t EXT_HEADING_TIMEOUT_MS = 2000; // Fallback to internal after 2s without update
-static bool g_extHeadingActive = false;				 // True when actively receiving external heading
+static float g_extHeadingDeg = 0.0f;	// External heading value (0-360)
+static uint32_t g_lastExtHeadingMs = 0; // Timestamp of last external heading update
+static bool g_extHeadingActive = false; // True when actively receiving external heading
+static bool g_extNewSample = false;		// Set when a new external heading arrives, consumed by fusion/PID
+
+// Heading source reported in telemetry
+enum HeadingSrc : uint8_t
+{
+	HSRC_FUSION = 0, // gyro integration corrected toward GPS course
+	HSRC_GYRO = 1,	 // gyro integration only (GPS stale or heading_mode=1)
+	HSRC_GPS = 2,	 // raw external GPS heading (heading_mode=2 or BNO055 dead)
+	HSRC_NONE = 3	 // no usable heading source
+};
 
 // Heading-hold state (always compiled)
 // BNO055 and heading-hold state
 static Adafruit_BNO055 g_bno = Adafruit_BNO055(55, 0x28);
 static bool g_bnoOk = false;
-static uint8_t g_bnoCalibStatus = 0;	   // 0-3: magnetometer calibration level
-static uint8_t g_bnoSysStatus = 0;		   // 0-3: system/fusion calibration level
 static uint8_t g_bnoGyroCalib = 0;		   // 0-3: gyroscope calibration level
 static uint32_t g_lastBnoReadMs = 0;	   // track last successful read
 static uint16_t g_bnoReadFailures = 0;	   // consecutive read failures
@@ -343,12 +350,22 @@ static float g_headErrInt = 0.0f;
 static float g_headPrevErr = 0.0f;
 static uint32_t g_headLastMs = 0;
 
-// Hybrid heading mode (NDOF with our own gyro integration + periodic mag correction)
+// Heading estimation state (updated once per loop by updateHeading())
 static float g_gyroHeadingDeg = 0.0f;	   // Our integrated gyro heading
 static uint32_t g_lastGyroIntegrateMs = 0; // Last time we integrated gyro
-static float g_magReferenceDeg = 0.0f;	   // Last trusted magnetometer reference
-static uint32_t g_lastMagCorrectionMs = 0; // When we last applied mag correction
-static bool g_magReferenceValid = false;   // Whether we have a valid mag reference
+static bool g_fusionAligned = false;	   // Gyro heading snapped to GPS course once
+static uint8_t g_headingSrc = HSRC_NONE;   // Current heading source
+static float g_curHeadingDeg = 0.0f;	   // Cached heading for this loop
+static bool g_curHeadingValid = false;	   // Cached heading validity
+static float g_lastGyroRateZ = 0.0f;	   // deg/s, for derivative-on-measurement
+static bool g_gyroRateValid = false;
+
+// PID term capture for telemetry
+static float g_pidP = 0.0f, g_pidI = 0.0f, g_pidD = 0.0f, g_pidOut = 0.0f;
+
+// Telemetry auto-stream (TELEM STREAM <ms>; 0 = off, RAM-only, off at boot)
+static uint16_t g_streamIntervalMs = 0;
+static uint32_t g_lastStreamMs = 0;
 
 // Telemetry: last commanded motor values (signed command domain and microseconds)
 static int16_t g_lastCmdL = 0;
@@ -390,6 +407,18 @@ static bool bnoBeginAuto()
 	return false;
 }
 
+// BNO055 always runs IMUPLUS (gyro+accel fusion, magnetometer unused).
+// The magnetometer is too disturbed by motor current to be trusted; absolute
+// reference comes from external GPS course instead (FUSION mode).
+static void bnoConfigure()
+{
+	g_bno.setMode(OPERATION_MODE_IMUPLUS);
+	delay(25); // Mode switch settling time
+	g_bno.setExtCrystalUse(true);
+	delay(10);
+	g_lastGyroIntegrateMs = millis();
+}
+
 static bool bnoReset()
 {
 	// Attempt to reset the BNO055 by reinitializing
@@ -399,110 +428,20 @@ static bool bnoReset()
 	if (!bnoBeginAuto())
 		return false;
 
-	// Set operation mode based on heading_mode config
-	// 0 = NDOF (hybrid: we use gyro primary with mag correction when conditions good)
-	// 1 = IMUPLUS (gyro-only, no magnetometer, drifts but immune to magnetic interference)
-	uint8_t headMode = ConfigStore::headingMode();
-	if (headMode == 1)
-	{
-		g_bno.setMode(OPERATION_MODE_IMUPLUS);
-	}
-	else
-	{
-		g_bno.setMode(OPERATION_MODE_NDOF);
-	}
-	delay(25);
-
-	// Use external crystal for timing accuracy
-	g_bno.setExtCrystalUse(true);
-	delay(10);
-
+	bnoConfigure();
 	g_bnoOk = true;
 	g_bnoReadFailures = 0;
 	g_lastHeadingChangeMs = millis();
-	g_lastGyroIntegrateMs = millis();
-	g_magReferenceValid = false; // Reset mag reference on sensor reset
-
-#if DEBUG_ENABLED && (DEBUG_STYLE == 0)
-	Serial.print(F("BNO055 reset, mode="));
-	Serial.println(headMode == 1 ? F("IMUPLUS") : F("NDOF"));
-#endif
 	return true;
 }
 
-static bool bnoConfigureAndCalibrate()
+static void checkBnoCalibration()
 {
 	if (!g_bnoOk)
-		return false;
-
-	// Set operation mode based on heading_mode config
-	uint8_t headMode = ConfigStore::headingMode();
-	if (headMode == 1)
-	{
-		// IMUPLUS: gyro + accelerometer fusion only (no magnetometer)
-		// Provides relative orientation, drifts ~1-2°/min
-		g_bno.setMode(OPERATION_MODE_IMUPLUS);
-	}
-	else
-	{
-		// NDOF: full 9-axis fusion (we use our own fusion logic on top)
-		g_bno.setMode(OPERATION_MODE_NDOF);
-	}
-	delay(25); // Mode switch settling time
-
-	// Use external crystal for better timing accuracy
-	g_bno.setExtCrystalUse(true);
-	delay(10);
-
-	// Initialize gyro integration state
-	g_lastGyroIntegrateMs = millis();
-	g_magReferenceValid = false;
-
-#if DEBUG_ENABLED && (DEBUG_STYLE == 0)
-	// Verify mode was set correctly
-	uint8_t mode = g_bno.getMode();
-	Serial.print(F("BNO055 mode: "));
-	Serial.print(mode);
-	if (headMode == 1)
-		Serial.println(mode == OPERATION_MODE_IMUPLUS ? F(" (IMUPLUS)") : F(" (unexpected!)"));
-	else
-		Serial.println(mode == OPERATION_MODE_NDOF ? F(" (NDOF)") : F(" (unexpected!)"));
-#endif
-
-	return true;
-}
-
-static bool checkBnoCalibration()
-{
-	if (!g_bnoOk)
-		return false;
-
+		return;
 	uint8_t sys, gyro, accel, mag;
 	g_bno.getCalibration(&sys, &gyro, &accel, &mag);
-	g_bnoCalibStatus = mag; // Store magnetometer calibration (0-3)
-	g_bnoSysStatus = sys;	// Store system/fusion calibration (0-3)
-	g_bnoGyroCalib = gyro;	// Store gyroscope calibration (0-3)
-
-#if DEBUG_ENABLED && (DEBUG_STYLE == 0)
-	// Report all calibration values for diagnostics
-	static uint32_t lastCalReport = 0;
-	if (millis() - lastCalReport > 10000)
-	{ // Every 10 seconds
-		Serial.print(F("Cal: S"));
-		Serial.print(sys);
-		Serial.print(F(" G"));
-		Serial.print(gyro);
-		Serial.print(F(" A"));
-		Serial.print(accel);
-		Serial.print(F(" M"));
-		Serial.println(mag);
-		lastCalReport = millis();
-	}
-#endif
-
-	// Consider calibrated if system >= 1 and mag >= 1
-	// (less strict than before - NDOF fusion helps even with partial cal)
-	return (sys >= 1 && mag >= 1);
+	g_bnoGyroCalib = gyro; // Only the gyro matters in IMUPLUS-based heading
 }
 
 // Read raw gyro Z rate for our own integration (degrees/second)
@@ -518,30 +457,42 @@ static bool readGyroRateZ(float &rateOut)
 	return true;
 }
 
-static bool readHeadingDeg(float &headingOut)
+// Update the heading estimate. Called once per 20 ms loop so gyro integration
+// stays continuous in every mode (heading stays usable when hold is engaged later).
+// Sources by heading_mode: 0 = FUSION (gyro corrected toward external GPS course),
+// 1 = GYRO (integration only, drifts 1-2 deg/min), 2 = GPS (raw external heading).
+// The magnetometer is never used.
+static void updateHeading()
 {
-	// Check if external GPS heading is available and fresh
 	uint32_t now = millis();
-	if (g_extHeadingActive && (now - g_lastExtHeadingMs < EXT_HEADING_TIMEOUT_MS))
-	{
-		// Use external GPS-derived heading from phone
-		headingOut = g_extHeadingDeg;
-		return true;
-	}
-	else if (g_extHeadingActive)
-	{
-		// External heading timed out - switch back to internal
-		g_extHeadingActive = false;
-		Serial.println(F("WARN: GPS heading timeout, reverting to BNO055"));
-	}
-
-	// Fall through to internal BNO055 heading
-	if (!g_bnoOk)
-		return false;
-
 	uint8_t headMode = ConfigStore::headingMode();
+	bool gpsFresh = g_extHeadingActive && (now - g_lastExtHeadingMs < ConfigStore::hdgExtTimeoutMs());
+	if (g_extHeadingActive && !gpsFresh)
+	{
+		g_extHeadingActive = false;
+		Serial.println(F("WARN gps_lost"));
+	}
 
-	// Check calibration periodically (every 5 seconds)
+	g_gyroRateValid = false;
+
+	// Raw-GPS source: explicit mode 2, or BNO055 dead/absent
+	if (headMode == 2 || !g_bnoOk)
+	{
+		if (gpsFresh)
+		{
+			g_headingSrc = HSRC_GPS;
+			g_curHeadingDeg = g_extHeadingDeg;
+			g_curHeadingValid = true;
+		}
+		else
+		{
+			g_headingSrc = HSRC_NONE;
+			g_curHeadingValid = false;
+		}
+		return;
+	}
+
+	// Gyro-based path (modes 0 and 1)
 	static uint32_t lastCalCheck = 0;
 	if (now - lastCalCheck > 5000)
 	{
@@ -549,139 +500,68 @@ static bool readHeadingDeg(float &headingOut)
 		lastCalCheck = now;
 	}
 
-	float h = 0.0f;
-
-	if (headMode == 1)
+	float gyroRateZ = 0.0f;
+	if (!readGyroRateZ(gyroRateZ))
 	{
-		// ===== MODE 1: IMUPLUS (gyro-only) =====
-		// BNO055 in IMUPLUS mode provides relative orientation from gyro+accel fusion
-		// We just read the Euler heading directly - it will drift over time but is
-		// immune to magnetic interference
-		imu::Vector<3> euler = g_bno.getVector(Adafruit_BNO055::VECTOR_EULER);
-		h = euler.x();
-
-		if (isnan(h))
+		g_bnoReadFailures++;
+		if (g_bnoReadFailures > 20)
+			bnoReset();
+		// Gyro read failed this cycle; fall back to raw GPS if available
+		if (gpsFresh)
 		{
-			g_bnoReadFailures++;
-			if (g_bnoReadFailures > 20)
-			{
-				bnoReset();
-			}
-			return false;
+			g_headingSrc = HSRC_GPS;
+			g_curHeadingDeg = g_extHeadingDeg;
+			g_curHeadingValid = true;
 		}
+		else
+		{
+			g_headingSrc = HSRC_NONE;
+			g_curHeadingValid = false;
+		}
+		return;
+	}
+	g_lastGyroRateZ = gyroRateZ;
+	g_gyroRateValid = true;
+
+	uint32_t dtMs = now - g_lastGyroIntegrateMs;
+	if (dtMs > 500)
+		dtMs = 20; // Clamp if too long (first call or stall)
+	g_lastGyroIntegrateMs = now;
+	g_gyroHeadingDeg = normalizeAngleDeg(g_gyroHeadingDeg + gyroRateZ * (dtMs / 1000.0f));
+
+	if (headMode == 0 && gpsFresh)
+	{
+		if (!g_fusionAligned)
+		{
+			// First GPS fix: snap gyro heading onto the GPS course. Shift the hold
+			// target by the same delta so heading error (and motors) don't jump.
+			float delta = shortestDiffDeg(g_extHeadingDeg, g_gyroHeadingDeg);
+			g_gyroHeadingDeg = normalizeAngleDeg(g_gyroHeadingDeg + delta);
+			if (g_headingHoldActive)
+				g_headingTargetDeg = normalizeAngleDeg(g_headingTargetDeg + delta);
+			g_fusionAligned = true;
+		}
+		else if (g_extNewSample && fabsf(gyroRateZ) < 10.0f)
+		{
+			// Drift correction per new GPS sample; skipped mid-turn because the
+			// GPS course lags the bow while rotating.
+			g_gyroHeadingDeg = normalizeAngleDeg(
+				g_gyroHeadingDeg + shortestDiffDeg(g_extHeadingDeg, g_gyroHeadingDeg) * ConfigStore::hdgGpsBlend());
+		}
+		g_extNewSample = false;
+		g_headingSrc = HSRC_FUSION;
 	}
 	else
 	{
-		// ===== MODE 0: NDOF HYBRID (our own gyro integration + periodic mag correction) =====
-		// Use NDOF mode but implement our own fusion:
-		// - Primary: integrate gyro rate for smooth, responsive heading
-		// - Correction: when conditions are good (motors quiet, low rotation), slowly
-		//   blend toward magnetometer heading to prevent drift
-
-		// Get gyro rate for integration
-		float gyroRateZ = 0.0f;
-		bool gyroOk = readGyroRateZ(gyroRateZ);
-
-		// Get NDOF Euler heading (magnetometer-fused)
-		imu::Vector<3> euler = g_bno.getVector(Adafruit_BNO055::VECTOR_EULER);
-		float magHeading = euler.x();
-
-		if (isnan(magHeading))
-		{
-			g_bnoReadFailures++;
-			if (g_bnoReadFailures > 20)
-			{
-				bnoReset();
-			}
-			return false;
-		}
-
-		// Calculate dt for integration
-		uint32_t dtMs = now - g_lastGyroIntegrateMs;
-		if (dtMs > 500)
-			dtMs = 20; // Clamp if too long (first call or stall)
-		float dtSec = dtMs / 1000.0f;
-		g_lastGyroIntegrateMs = now;
-
-		// Integrate gyro rate into our heading
-		if (gyroOk)
-		{
-			g_gyroHeadingDeg += gyroRateZ * dtSec; // Positive: CW rotation increases heading
-			g_gyroHeadingDeg = normalizeAngleDeg(g_gyroHeadingDeg);
-		}
-
-		// Initialize gyro heading from mag on first valid reading
-		if (!g_magReferenceValid && g_bnoCalibStatus >= 1)
-		{
-			g_gyroHeadingDeg = magHeading;
-			g_magReferenceDeg = magHeading;
-			g_magReferenceValid = true;
-			g_lastMagCorrectionMs = now;
-		}
-
-		// Periodic magnetometer correction (when conditions are favorable)
-		// Conditions for applying mag correction:
-		// - Mag calibration >= 2 (reasonable quality)
-		// - Gyro rate is low (device not actively rotating)
-		// - At least 500ms since last correction
-		bool magCalibOk = (g_bnoCalibStatus >= 2);
-		bool lowRotation = (fabsf(gyroRateZ) < 5.0f); // Less than 5 deg/s rotation
-		bool correctionInterval = (now - g_lastMagCorrectionMs > 500);
-
-		if (g_magReferenceValid && magCalibOk && lowRotation && correctionInterval)
-		{
-			// Calculate difference between our gyro heading and magnetometer
-			float magDiff = shortestDiffDeg(magHeading, g_gyroHeadingDeg);
-
-			// Only correct if difference is reasonable (not a wild jump)
-			if (fabsf(magDiff) < 45.0f)
-			{
-				// Blend toward magnetometer: 20% correction per application
-				// More aggressive to quickly correct accumulated gyro drift
-				g_gyroHeadingDeg += magDiff * 0.20f;
-				g_gyroHeadingDeg = normalizeAngleDeg(g_gyroHeadingDeg);
-				g_lastMagCorrectionMs = now;
-
-#if DEBUG_ENABLED && (DEBUG_STYLE == 0)
-				static uint32_t lastMagDebug = 0;
-				if (now - lastMagDebug > 10000)
-				{
-					Serial.print(F("Mag corr: diff="));
-					Serial.print(magDiff, 1);
-					Serial.print(F(" gyro="));
-					Serial.print(g_gyroHeadingDeg, 1);
-					Serial.print(F(" mag="));
-					Serial.println(magHeading, 1);
-					lastMagDebug = now;
-				}
-#endif
-			}
-			else
-			{
-				// Large discrepancy - magnetometer may be disturbed, skip this correction
-#if DEBUG_ENABLED && (DEBUG_STYLE == 0)
-				Serial.print(F("Mag skip: diff="));
-				Serial.println(magDiff, 1);
-#endif
-			}
-		}
-
-		// Use our fused gyro heading
-		h = g_gyroHeadingDeg;
+		g_headingSrc = HSRC_GYRO;
 	}
 
-	// Common processing for both modes
-
-	// Normalize to 0-360 range
-	h = fmod(h, 360.0f);
-	if (h < 0)
-		h += 360.0f;
+	float h = g_gyroHeadingDeg;
 
 	// Detect stuck sensor: if heading hasn't changed by more than 0.5° in 60 seconds
 	float diff = fabsf(h - g_lastValidHeading);
 	if (diff > 180.0f)
 		diff = 360.0f - diff; // Handle wrap
-
 	if (diff > 0.5f)
 	{
 		g_lastHeadingChangeMs = now;
@@ -689,20 +569,24 @@ static bool readHeadingDeg(float &headingOut)
 	}
 	else if (now - g_lastHeadingChangeMs > 60000)
 	{
-#if DEBUG_ENABLED && (DEBUG_STYLE == 0)
-		Serial.println(F("BNO055: heading stuck 60s, resetting..."));
-#endif
 		bnoReset();
-		return false;
+		g_headingSrc = HSRC_NONE;
+		g_curHeadingValid = false;
+		return;
 	}
 
-	// Reading is good
 	g_bnoReadFailures = 0;
 	g_lastBnoReadMs = now;
+	g_curHeadingDeg = h;
+	g_curHeadingValid = true;
+}
 
-	// Apply compass mounting correction
-	h += (float)ConfigStore::compassCorrectionDeg();
-	headingOut = normalizeAngleDeg(h);
+// Latest heading computed by updateHeading() this loop.
+static bool readHeadingDeg(float &headingOut)
+{
+	if (!g_curHeadingValid)
+		return false;
+	headingOut = g_curHeadingDeg;
 	return true;
 }
 
@@ -712,9 +596,15 @@ static inline float cfgHeadKd() { return ConfigStore::headKd(); }
 static inline float cfgHeadCmdMax() { return ConfigStore::headCmdMax(); }
 static inline float cfgHeadingDeadband() { return ConfigStore::headingDeadbandDeg(); }
 static inline uint16_t cfgSpeedZeroThresh() { return (uint16_t)ConfigStore::speedZeroThresh(); }
-static inline float cfgSpeedHighFrac() { return ConfigStore::speedHighFrac() / 1000.0f; }
+static inline float cfgSpeedHighFrac() { return ConfigStore::speedHighFrac(); }
 static inline int16_t cfgSpinCmdMin() { return ConfigStore::spinCmdMin(); }
 static inline int16_t cfgSpinCmdMax() { return ConfigStore::spinCmdMax(); }
+
+// Derivative state for the raw-GPS (no gyro) case: heading is a ~1 Hz staircase,
+// so d is computed only when a new sample arrives and low-pass filtered.
+static float g_dFilt = 0.0f;
+static float g_dPrevSampleErr = 0.0f;
+static uint32_t g_dPrevSampleMs = 0;
 
 static float headingPidStep(float errDeg, float dtSec)
 {
@@ -741,7 +631,6 @@ static float headingPidStep(float errDeg, float dtSec)
 	float Kp = cfgHeadKp();
 	float Ki = cfgHeadKi();
 	float Kd = cfgHeadKd();
-	cmdMax = cfgHeadCmdMax();
 	float iMax = (Ki > 0.0f) ? (cmdMax / Ki) : 0.0f;
 	if (Ki > 0.0f)
 	{
@@ -750,29 +639,82 @@ static float headingPidStep(float errDeg, float dtSec)
 		else if (g_headErrInt < -iMax)
 			g_headErrInt = -iMax;
 	}
-	float d = (dtSec > 0.0f) ? ((errDeg - g_headPrevErr) / dtSec) : 0.0f;
+	// Derivative on measurement: the gyro rate is smooth at 50 Hz and immune to
+	// target steps and to the stepwise external GPS heading. d(err)/dt = -d(heading)/dt.
+	float d;
+	if (g_gyroRateValid)
+	{
+		d = -g_lastGyroRateZ;
+	}
+	else
+	{
+		if (g_extNewSample)
+		{
+			uint32_t nowMs = millis();
+			if (g_dPrevSampleMs != 0)
+			{
+				float dts = (nowMs - g_dPrevSampleMs) / 1000.0f;
+				if (dts > 0.05f)
+				{
+					float dErr = errDeg - g_dPrevSampleErr;
+					if (dErr > 180.0f)
+						dErr -= 360.0f;
+					else if (dErr < -180.0f)
+						dErr += 360.0f;
+					float dRaw = dErr / dts;
+					g_dFilt += 0.3f * (dRaw - g_dFilt);
+				}
+			}
+			g_dPrevSampleErr = errDeg;
+			g_dPrevSampleMs = nowMs;
+			g_extNewSample = false;
+		}
+		d = g_dFilt;
+	}
 	g_headPrevErr = errDeg;
-	float out = Kp * errDeg + Ki * g_headErrInt + Kd * d;
+	g_pidP = Kp * errDeg;
+	g_pidI = Ki * g_headErrInt;
+	g_pidD = Kd * d;
+	float out = g_pidP + g_pidI + g_pidD;
 	if (out > cmdMax)
 		out = cmdMax;
 	else if (out < -cmdMax)
 		out = -cmdMax;
+	g_pidOut = out;
 	return out;
 }
+
+// Last outputs applied while holding; reused to freeze the motors (boat keeps
+// going roughly straight) when every heading source is lost mid-hold.
+static int16_t g_frozenL = 0, g_frozenR = 0;
+static bool g_holdSourceLost = false;
 
 static void applyHeadingHoldIfNeeded(int16_t &cmdL, int16_t &cmdR)
 {
 	if (!g_headingHoldActive)
-		return;
-	// Allow heading hold with GPS-only source; BNO055 only required when no external heading
-	if (!g_bnoOk && !g_extHeadingActive)
 		return;
 	// Preserve base (pre-correction) commands so we can restore them when error is small
 	int16_t baseL = cmdL;
 	int16_t baseR = cmdR;
 	float heading;
 	if (!readHeadingDeg(heading))
+	{
+		// No heading source at all: freeze last applied outputs and wait for one to return
+		if (!g_holdSourceLost)
+		{
+			g_holdSourceLost = true;
+			Serial.println(F("WARN hdg_lost"));
+		}
+		cmdL = g_frozenL;
+		cmdR = g_frozenR;
 		return;
+	}
+	if (g_holdSourceLost)
+	{
+		g_holdSourceLost = false;
+		g_headLastMs = 0; // avoid a dt spike across the gap
+		Serial.println(F("INFO hdg_ok"));
+	}
 	float err = shortestDiffDeg(g_headingTargetDeg, heading);
 	float aerr = fabsf(err);
 
@@ -792,6 +734,8 @@ static void applyHeadingHoldIfNeeded(int16_t &cmdL, int16_t &cmdR)
 		// Restore original pre-correction outputs so Air setpoints are respected
 		cmdL = baseL;
 		cmdR = baseR;
+		g_frozenL = cmdL;
+		g_frozenR = cmdR;
 		return;
 	}
 
@@ -803,38 +747,6 @@ static void applyHeadingHoldIfNeeded(int16_t &cmdL, int16_t &cmdR)
 	// Avoid tiny bias from noise
 	if (abs((int)yawCmd) < 20)
 		yawCmd = 0;
-
-	// Adaptive linear boost: scale up gently with larger heading error while respecting kayak's limited turn rate.
-	// Rationale: abrupt fixed boosts can cause overshoot; here we linearly scale from 1.0x at 2*deadband
-	// to a modest maximum (e.g. 1.35x) at a large but realistic error (e.g. 90 deg).
-	{
-		float db = cfgHeadingDeadband();
-		float triggerErr = db * ConfigStore::headBoostTriggerMult(); // configurable start multiplier
-		float e = fabsf(err);
-		if (e > triggerErr && yawCmd != 0)
-		{
-			// Limit boost consideration if we're already near max authority
-			int16_t absYaw = abs(yawCmd);
-			int16_t cmdMax = (int16_t)cfgHeadCmdMax();
-			if (absYaw < (int16_t)(cmdMax * 0.85f))
-			{
-				const float maxErrForBoost = 90.0f;					// beyond this treat as "fully boosted" (kayak practically turning as hard as allowed)
-				const float maxBoost = ConfigStore::headMaxBoost(); // configurable gentle upper multiplier
-				float t = (e - triggerErr) / (maxErrForBoost - triggerErr);
-				if (t > 1.0f)
-					t = 1.0f;
-				else if (t < 0.0f)
-					t = 0.0f;
-				float mult = 1.0f + t * (maxBoost - 1.0f);
-				int32_t boosted = (int32_t)((float)yawCmd * mult);
-				if (boosted > cmdMax)
-					boosted = cmdMax;
-				else if (boosted < -cmdMax)
-					boosted = -cmdMax;
-				yawCmd = (int16_t)boosted;
-			}
-		}
-	}
 
 	if (avgMag <= (int16_t)cfgSpeedZeroThresh())
 	{
@@ -882,6 +794,8 @@ static void applyHeadingHoldIfNeeded(int16_t &cmdL, int16_t &cmdR)
 		cmdR = 1000;
 	else if (cmdR < -1000)
 		cmdR = -1000;
+	g_frozenL = cmdL;
+	g_frozenR = cmdR;
 }
 // End heading-hold section
 
@@ -1053,6 +967,69 @@ static void replyErr(const __FlashStringHelper *msg)
 	Serial.println(msg);
 }
 
+static void printModeName()
+{
+	switch (g_mode)
+	{
+	case MODE_DISARMED:
+		Serial.print(F("DIS"));
+		break;
+	case MODE_NORMAL:
+		Serial.print(F("NRM"));
+		break;
+	case MODE_AIR:
+		Serial.print(F("AIR"));
+		break;
+	case MODE_HEADING:
+		Serial.print(F("HDG"));
+		break;
+	case MODE_EXT:
+		Serial.print(F("EXT"));
+		break;
+	default:
+		Serial.print(F("?"));
+		break;
+	}
+}
+
+static void noteExtHeading(float deg)
+{
+	if (!g_extHeadingActive)
+		Serial.println(F("INFO gps_ok"));
+	g_extHeadingDeg = normalizeAngleDeg(deg);
+	g_lastExtHeadingMs = millis();
+	g_extHeadingActive = true;
+	g_extNewSample = true;
+}
+
+static void disableExtHeading()
+{
+	g_extHeadingActive = false;
+	g_extNewSample = false;
+}
+
+// Shared body of HDGEXT <deg> and HEAD EXT <deg>. Negative value disables.
+static void cmdExtHeading(char *val)
+{
+	if (!val)
+	{
+		replyErr(F("need deg"));
+		return;
+	}
+	char *endp = nullptr;
+	double deg = strtod(val, &endp);
+	if (endp == val || (*endp != 0))
+	{
+		replyErr(F("bad number"));
+		return;
+	}
+	if (deg < 0.0)
+		disableExtHeading();
+	else
+		noteExtHeading((float)deg);
+	replyOk();
+}
+
 static void cmdHelp()
 {
 	Serial.println(F("Commands:"));
@@ -1069,12 +1046,14 @@ static void cmdHelp()
 	Serial.println(F("  TELEM MOTORS - last motor commands"));
 	Serial.println(F("  TELEM HEADING - current/target/error"));
 	Serial.println(F("  TELEM ALL - combined snapshot"));
+	Serial.println(F("  TELEM STREAM <ms> - auto HDG line every <ms> (0=off)"));
 	Serial.println(F("  HEAD ON - enable heading hold (capture current)"));
 	Serial.println(F("  HEAD OFF - disable heading hold"));
 	Serial.println(F("  HEAD SET <deg> - set target to value"));
 	Serial.println(F("  HEAD TARGET - report current target"));
-	Serial.println(F("  HEAD RESET - force compass sensor reset"));
-	Serial.println(F("  HEAD EXT <deg> - use external GPS heading"));
+	Serial.println(F("  HEAD RESET - force gyro sensor reset"));
+	Serial.println(F("  HEAD SRC - report heading source"));
+	Serial.println(F("  HDGEXT <deg> - external GPS heading (<0 disables)"));
 	Serial.println(F("  HEAD INT - switch back to internal heading"));
 	Serial.println(F("  EXT <L> <R> - API motor control (-1..1)"));
 	Serial.println(F("  RESET - disarm and neutral outputs"));
@@ -1229,123 +1208,6 @@ static void processLine(char *line)
 		}
 		if (icmp(sub, "GET") == 0)
 		{
-			if (icmp(sub, "MOTORS") == 0)
-			{
-				Serial.print(F("MOTORS cmdL="));
-				Serial.print(g_lastCmdL);
-				Serial.print(F(" cmdR="));
-				Serial.print(g_lastCmdR);
-				Serial.print(F(" usL="));
-				Serial.print(g_lastUsL);
-				Serial.print(F(" usR="));
-				Serial.print(g_lastUsR);
-				Serial.println();
-				return;
-			}
-			if (icmp(sub, "HEADING") == 0)
-			{
-				Serial.print(F("HEADING bno="));
-				Serial.print(g_bnoOk ? 1 : 0);
-				Serial.print(F(" mode="));
-				Serial.print(ConfigStore::headingMode() == 1 ? F("IMU") : F("NDOF"));
-				Serial.print(F(" ext="));
-				Serial.print(g_extHeadingActive ? 1 : 0);
-				Serial.print(F(" sys="));
-				Serial.print(g_bnoSysStatus);
-				Serial.print(F(" gyro="));
-				Serial.print(g_bnoGyroCalib);
-				Serial.print(F(" mag="));
-				Serial.print(g_bnoCalibStatus);
-				float curH;
-				if (readHeadingDeg(curH))
-				{
-					Serial.print(F(" cur="));
-					Serial.print(curH, 2);
-					Serial.print(F(" hold="));
-					Serial.print(g_headingHoldActive ? 1 : 0);
-					if (g_headingHoldActive)
-					{
-						float err = shortestDiffDeg(g_headingTargetDeg, curH);
-						Serial.print(F(" tgt="));
-						Serial.print(g_headingTargetDeg, 2);
-						Serial.print(F(" err="));
-						Serial.print(err, 2);
-					}
-				}
-				Serial.println();
-				return;
-			}
-			if (icmp(sub, "ALL") == 0)
-			{
-				// Combine STATUS + RC + MOTORS + HEADING in a single line for easy logging
-				RcInputs rc = readRc();
-				Serial.print(F("ALL mode="));
-				switch (g_mode)
-				{
-				case MODE_DISARMED:
-					Serial.print(F("DIS"));
-					break;
-				case MODE_NORMAL:
-					Serial.print(F("NRM"));
-					break;
-				case MODE_AIR:
-					Serial.print(F("AIR"));
-					break;
-				case MODE_HEADING:
-					Serial.print(F("HDG"));
-					break;
-				case MODE_EXT:
-					Serial.print(F("EXT"));
-					break;
-				default:
-					Serial.print(F("?"));
-					break;
-				}
-				Serial.print(F(" armed="));
-				Serial.print(g_armed ? 1 : 0);
-				Serial.print(F(" bno="));
-				Serial.print(g_bnoOk ? 1 : 0);
-				Serial.print(F(" fsHold="));
-				Serial.print(g_holdFailsafe ? 1 : 0);
-				Serial.print(F(" yawUs="));
-				Serial.print(rc.usYaw);
-				Serial.print(F(" thrUs="));
-				Serial.print(rc.usThr);
-				Serial.print(F(" nUs="));
-				Serial.print(rc.usBtnNorm);
-				Serial.print(F(" aUs="));
-				Serial.print(rc.usBtnAir);
-				Serial.print(F(" hUs="));
-				Serial.print(rc.usBtnHold);
-				Serial.print(F(" yaw="));
-				Serial.print(rc.yaw);
-				Serial.print(F(" thr="));
-				Serial.print(rc.thr);
-				Serial.print(F(" cmdL="));
-				Serial.print(g_lastCmdL);
-				Serial.print(F(" cmdR="));
-				Serial.print(g_lastCmdR);
-				Serial.print(F(" usL="));
-				Serial.print(g_lastUsL);
-				Serial.print(F(" usR="));
-				Serial.print(g_lastUsR);
-				float curH;
-				if (g_bnoOk && readHeadingDeg(curH))
-				{
-					Serial.print(F(" curH="));
-					Serial.print(curH, 1);
-					if (g_headingHoldActive)
-					{
-						float err = shortestDiffDeg(g_headingTargetDeg, curH);
-						Serial.print(F(" tgtH="));
-						Serial.print(g_headingTargetDeg, 1);
-						Serial.print(F(" errH="));
-						Serial.print(err, 1);
-					}
-				}
-				Serial.println();
-				return;
-			}
 			char *pname = nextToken(cursor);
 			cmdCfgGet(pname);
 			return;
@@ -1382,27 +1244,7 @@ static void processLine(char *line)
 		{
 			// Emit one line with key=value pairs
 			Serial.print(F("STATUS mode="));
-			switch (g_mode)
-			{
-			case MODE_DISARMED:
-				Serial.print(F("DIS"));
-				break;
-			case MODE_NORMAL:
-				Serial.print(F("NRM"));
-				break;
-			case MODE_AIR:
-				Serial.print(F("AIR"));
-				break;
-			case MODE_HEADING:
-				Serial.print(F("HDG"));
-				break;
-			case MODE_EXT:
-				Serial.print(F("EXT"));
-				break;
-			default:
-				Serial.print(F("?"));
-				break;
-			}
+			printModeName();
 			Serial.print(F(" armed="));
 			Serial.print(g_armed ? 1 : 0);
 			Serial.print(F(" bno="));
@@ -1458,37 +1300,42 @@ static void processLine(char *line)
 		}
 		if (icmp(sub, "HEADING") == 0)
 		{
-			Serial.print(F("HEADING bno="));
+			Serial.print(F("HEADING src="));
+			Serial.print(g_headingSrc);
+			Serial.print(F(" bno="));
 			Serial.print(g_bnoOk ? 1 : 0);
-			Serial.print(F(" mode="));
-			Serial.print(ConfigStore::headingMode() == 1 ? F("IMU") : F("NDOF"));
-			Serial.print(F(" ext="));
-			Serial.print(g_extHeadingActive ? 1 : 0);
-			Serial.print(F(" sys="));
-			Serial.print(g_bnoSysStatus);
 			Serial.print(F(" gyro="));
 			Serial.print(g_bnoGyroCalib);
-			Serial.print(F(" mag="));
-			Serial.print(g_bnoCalibStatus);
+			Serial.print(F(" ext="));
+			Serial.print(g_extHeadingActive ? 1 : 0);
+			Serial.print(F(" age="));
+			Serial.print(g_lastExtHeadingMs ? (long)(millis() - g_lastExtHeadingMs) : -1L);
 			Serial.print(F(" fails="));
 			Serial.print(g_bnoReadFailures);
-			Serial.print(F(" lastMs="));
-			Serial.print(g_lastBnoReadMs);
 			float curH;
-			if (readHeadingDeg(curH))
+			bool haveH = readHeadingDeg(curH);
+			if (haveH)
 			{
 				Serial.print(F(" cur="));
 				Serial.print(curH, 2);
-				Serial.print(F(" hold="));
-				Serial.print(g_headingHoldActive ? 1 : 0);
-				if (g_headingHoldActive)
-				{
-					float err = shortestDiffDeg(g_headingTargetDeg, curH);
-					Serial.print(F(" tgt="));
-					Serial.print(g_headingTargetDeg, 2);
-					Serial.print(F(" err="));
-					Serial.print(err, 2);
-				}
+			}
+			Serial.print(F(" hold="));
+			Serial.print(g_headingHoldActive ? 1 : 0);
+			if (g_headingHoldActive && haveH)
+			{
+				float err = shortestDiffDeg(g_headingTargetDeg, curH);
+				Serial.print(F(" tgt="));
+				Serial.print(g_headingTargetDeg, 2);
+				Serial.print(F(" err="));
+				Serial.print(err, 2);
+				Serial.print(F(" p="));
+				Serial.print((int)g_pidP);
+				Serial.print(F(" i="));
+				Serial.print((int)g_pidI);
+				Serial.print(F(" d="));
+				Serial.print((int)g_pidD);
+				Serial.print(F(" y="));
+				Serial.print((int)g_pidOut);
 			}
 			Serial.println();
 			return;
@@ -1497,27 +1344,7 @@ static void processLine(char *line)
 		{
 			RcInputs rc = readRc();
 			Serial.print(F("ALL mode="));
-			switch (g_mode)
-			{
-			case MODE_DISARMED:
-				Serial.print(F("DIS"));
-				break;
-			case MODE_NORMAL:
-				Serial.print(F("NRM"));
-				break;
-			case MODE_AIR:
-				Serial.print(F("AIR"));
-				break;
-			case MODE_HEADING:
-				Serial.print(F("HDG"));
-				break;
-			case MODE_EXT:
-				Serial.print(F("EXT"));
-				break;
-			default:
-				Serial.print(F("?"));
-				break;
-			}
+			printModeName();
 			Serial.print(F(" armed="));
 			Serial.print(g_armed ? 1 : 0);
 			Serial.print(F(" hold="));
@@ -1549,7 +1376,7 @@ static void processLine(char *line)
 			Serial.print(F(" usR="));
 			Serial.print(g_lastUsR);
 			float curH;
-			if (g_bnoOk && readHeadingDeg(curH))
+			if (readHeadingDeg(curH))
 			{
 				Serial.print(F(" curH="));
 				Serial.print(curH, 1);
@@ -1563,6 +1390,31 @@ static void processLine(char *line)
 				}
 			}
 			Serial.println();
+			return;
+		}
+		if (icmp(sub, "STREAM") == 0)
+		{
+			char *val = nextToken(cursor);
+			if (!val)
+			{
+				replyErr(F("need ms"));
+				return;
+			}
+			long ms = atol(val);
+			if (ms <= 0)
+			{
+				g_streamIntervalMs = 0;
+			}
+			else
+			{
+				if (ms < 100)
+					ms = 100;
+				if (ms > 2000)
+					ms = 2000;
+				g_streamIntervalMs = (uint16_t)ms;
+				g_lastStreamMs = millis();
+			}
+			replyOk();
 			return;
 		}
 		replyErr(F("bad TELEM sub"));
@@ -1695,39 +1547,30 @@ static void processLine(char *line)
 		}
 		if (icmp(sub, "EXT") == 0)
 		{
-			// HEAD EXT <deg> - provide external GPS heading from phone
-			char *val = nextToken(cursor);
-			if (!val)
-			{
-				replyErr(F("need deg"));
-				return;
-			}
-			char *endp = nullptr;
-			double deg = strtod(val, &endp);
-			if (endp == val || (*endp != 0))
-			{
-				replyErr(F("bad number"));
-				return;
-			}
-			// Normalize to 0-360
-			while (deg >= 360.0)
-				deg -= 360.0;
-			while (deg < 0.0)
-				deg += 360.0;
-			g_extHeadingDeg = (float)deg;
-			g_lastExtHeadingMs = millis();
-			g_extHeadingActive = true;
-			replyOk();
+			// HEAD EXT <deg> - provide external GPS heading from phone (negative disables)
+			cmdExtHeading(nextToken(cursor));
 			return;
 		}
 		if (icmp(sub, "INT") == 0)
 		{
 			// HEAD INT - force switch back to internal heading
-			g_extHeadingActive = false;
+			disableExtHeading();
 			replyOk();
 			return;
 		}
+		if (icmp(sub, "SRC") == 0)
+		{
+			Serial.print(F("HEADING SRC="));
+			Serial.println(g_extHeadingActive ? F("EXTERNAL") : F("INTERNAL"));
+			return;
+		}
 		replyErr(F("bad HEAD sub"));
+		return;
+	}
+	if (icmp(tok, "HDGEXT") == 0)
+	{
+		// HDGEXT <deg> - external GPS heading from phone (negative disables)
+		cmdExtHeading(nextToken(cursor));
 		return;
 	}
 	if (icmp(tok, "EXT") == 0)
@@ -1784,6 +1627,41 @@ static void processLine(char *line)
 		return;
 	}
 	replyErr(F("unknown"));
+}
+
+// Compact periodic heading/PID line for tuning-session logging (TELEM STREAM <ms>).
+// ~70 bytes; the phone app records these into its telemetry log.
+static void maybeStreamTelem()
+{
+	if (g_streamIntervalMs == 0)
+		return;
+	uint32_t now = millis();
+	if (now - g_lastStreamMs < g_streamIntervalMs)
+		return;
+	g_lastStreamMs = now;
+	Serial.print(F("HDG s="));
+	Serial.print(g_headingSrc);
+	Serial.print(F(" h="));
+	if (g_curHeadingValid)
+		Serial.print(g_curHeadingDeg, 1);
+	else
+		Serial.print(-1);
+	Serial.print(F(" t="));
+	Serial.print(g_headingTargetDeg, 1);
+	Serial.print(F(" e="));
+	Serial.print(g_curHeadingValid ? shortestDiffDeg(g_headingTargetDeg, g_curHeadingDeg) : 0.0f, 1);
+	Serial.print(F(" p="));
+	Serial.print((int)g_pidP);
+	Serial.print(F(" i="));
+	Serial.print((int)g_pidI);
+	Serial.print(F(" d="));
+	Serial.print((int)g_pidD);
+	Serial.print(F(" y="));
+	Serial.print((int)g_pidOut);
+	Serial.print(F(" L="));
+	Serial.print(g_lastCmdL);
+	Serial.print(F(" R="));
+	Serial.println(g_lastCmdR);
 }
 
 // Handle command input from USB Serial only
@@ -1851,34 +1729,10 @@ void setup()
 	g_bnoOk = bnoBeginAuto();
 	if (g_bnoOk)
 	{
-#if DEBUG_ENABLED && (DEBUG_STYLE == 0)
-		Serial.println(F("BNO055 OK"));
-#endif
-		// Configure operation mode and calibration
-		if (bnoConfigureAndCalibrate())
-		{
-#if DEBUG_ENABLED && (DEBUG_STYLE == 0)
-			Serial.println(F("BNO055 configured for NDOF mode"));
-#endif
-			// Initial calibration check
-			delay(100); // Allow sensor to stabilize
-			checkBnoCalibration();
-#if DEBUG_ENABLED && (DEBUG_STYLE == 0)
-			Serial.print(F("Mag calib: "));
-			Serial.println(g_bnoCalibStatus);
-			if (g_bnoCalibStatus < 2)
-			{
-				Serial.println(F("WARNING: Magnetometer not calibrated!"));
-				Serial.println(F("Move in figure-8 pattern to calibrate."));
-			}
-#endif
-		}
-	}
-	else
-	{
-#if DEBUG_ENABLED && (DEBUG_STYLE == 0)
-		Serial.println(F("BNO055 NOT FOUND"));
-#endif
+		bnoConfigure();
+		delay(100); // Allow sensor to stabilize
+		checkBnoCalibration();
+		g_lastHeadingChangeMs = millis();
 	}
 }
 
@@ -2040,6 +1894,11 @@ void loop()
 	nextTickMs = millis() + 20; // schedule next
 
 	RcInputs rc = readRc();
+
+	// Keep the heading estimate fresh every loop, in every mode, so gyro
+	// integration never gaps and heading is valid the moment hold is engaged.
+	if (ConfigStore::headingHoldEnabled())
+		updateHeading();
 
 	// Failsafe with debounce on invalid RC
 	if (!rc.valid)
@@ -2285,4 +2144,6 @@ void loop()
 			g_lastUsR = usR;
 		}
 	}
+
+	maybeStreamTelem();
 }

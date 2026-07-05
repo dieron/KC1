@@ -29,11 +29,14 @@
 #ifndef HEADHOLD_ENABLED
 #define HEADHOLD_ENABLED 1
 #endif
-#ifndef COMPASS_CORRECTION_DEG
-#define COMPASS_CORRECTION_DEG 0
-#endif
 #ifndef HEADING_MODE
-#define HEADING_MODE 0 // 0 = NDOF hybrid (default), 1 = IMUPLUS gyro-only
+#define HEADING_MODE 0 // 0 = FUSION (gyro+GPS), 1 = GYRO only, 2 = GPS raw
+#endif
+#ifndef HDG_EXT_TIMEOUT_MS
+#define HDG_EXT_TIMEOUT_MS 3000
+#endif
+#ifndef HDG_GPS_BLEND
+#define HDG_GPS_BLEND 0.20f
 #endif
 #ifndef HEADING_DEADBAND_DEG
 #define HEADING_DEADBAND_DEG 5.0f
@@ -83,12 +86,6 @@
 #ifndef HDG_GAIN_PER_CYCLE
 #define HDG_GAIN_PER_CYCLE 15
 #endif
-#ifndef HEAD_BOOST_TRIGGER_MULT
-#define HEAD_BOOST_TRIGGER_MULT 2.0f
-#endif
-#ifndef HEAD_MAX_BOOST
-#define HEAD_MAX_BOOST 1.35f
-#endif
 #ifndef MOTOR_START_US_L
 #define MOTOR_START_US_L 0
 #endif
@@ -129,15 +126,14 @@ const ConfigStore::ConfigData ConfigStore::_defaults = {
 	(uint16_t)STALE_TIMEOUT_MS,
 	(int16_t)AIR_GAIN_PER_CYCLE,
 	(int16_t)HDG_GAIN_PER_CYCLE,
-	(float)HEAD_BOOST_TRIGGER_MULT,
-	(float)HEAD_MAX_BOOST,
 	(uint16_t)MOTOR_START_US_L,
 	(uint16_t)MOTOR_START_US_R,
 	(float)MOTOR_SCALE_L,
 	(float)MOTOR_SCALE_R,
 	(uint16_t)MOTOR_START_REGION,
-	(int16_t)COMPASS_CORRECTION_DEG,
-	(uint8_t)HEADING_MODE};
+	(uint8_t)HEADING_MODE,
+	(uint16_t)HDG_EXT_TIMEOUT_MS,
+	(float)HDG_GPS_BLEND};
 bool ConfigStore::_dirty = false;
 
 // PROGMEM names
@@ -146,7 +142,6 @@ static const char n_reverseRight[] PROGMEM = "reverse_right";
 static const char n_motorExpoL[] PROGMEM = "motor_expo_l";
 static const char n_motorExpoR[] PROGMEM = "motor_expo_r";
 static const char n_headingHoldEn[] PROGMEM = "heading_hold_en";
-static const char n_compassCorrectionDeg[] PROGMEM = "compass_correction_deg";
 static const char n_headingDeadband[] PROGMEM = "heading_deadband_deg";
 static const char n_headKp[] PROGMEM = "head_kp";
 static const char n_headKi[] PROGMEM = "head_ki";
@@ -163,14 +158,14 @@ static const char n_deadCenter[] PROGMEM = "dead_center";
 static const char n_staleTimeoutMs[] PROGMEM = "stale_timeout_ms";
 static const char n_airGainPerCycle[] PROGMEM = "air_gain_per_cycle";
 static const char n_hdgGainPerCycle[] PROGMEM = "hdg_gain_per_cycle";
-static const char n_headBoostTriggerMult[] PROGMEM = "head_boost_trigger_mult";
-static const char n_headMaxBoost[] PROGMEM = "head_max_boost";
 static const char n_motorStartUsL[] PROGMEM = "motor_start_us_l";
 static const char n_motorStartUsR[] PROGMEM = "motor_start_us_r";
 static const char n_motorScaleL[] PROGMEM = "motor_scale_l";
 static const char n_motorScaleR[] PROGMEM = "motor_scale_r";
 static const char n_motorStartRegion[] PROGMEM = "motor_start_region";
 static const char n_headingMode[] PROGMEM = "heading_mode";
+static const char n_hdgExtTimeoutMs[] PROGMEM = "hdg_ext_timeout_ms";
+static const char n_hdgGpsBlend[] PROGMEM = "hdg_gps_blend";
 
 ConfigStore::ConfigStore::Entry *ConfigStore::table()
 {
@@ -196,22 +191,21 @@ ConfigStore::ConfigStore::Entry *ConfigStore::table()
 		{(const __FlashStringHelper *)n_staleTimeoutMs, PT_U16, &_data.staleTimeoutMs, &_defaults.staleTimeoutMs},
 		{(const __FlashStringHelper *)n_airGainPerCycle, PT_I16, &_data.airGainPerCycle, &_defaults.airGainPerCycle},
 		{(const __FlashStringHelper *)n_hdgGainPerCycle, PT_I16, &_data.hdgGainPerCycle, &_defaults.hdgGainPerCycle},
-		{(const __FlashStringHelper *)n_headBoostTriggerMult, PT_FLOAT, &_data.headBoostTriggerMult, &_defaults.headBoostTriggerMult},
-		{(const __FlashStringHelper *)n_headMaxBoost, PT_FLOAT, &_data.headMaxBoost, &_defaults.headMaxBoost},
 		{(const __FlashStringHelper *)n_motorStartUsL, PT_U16, &_data.motorStartUsL, &_defaults.motorStartUsL},
 		{(const __FlashStringHelper *)n_motorStartUsR, PT_U16, &_data.motorStartUsR, &_defaults.motorStartUsR},
 		{(const __FlashStringHelper *)n_motorScaleL, PT_FLOAT, &_data.motorScaleL, &_defaults.motorScaleL},
 		{(const __FlashStringHelper *)n_motorScaleR, PT_FLOAT, &_data.motorScaleR, &_defaults.motorScaleR},
 		{(const __FlashStringHelper *)n_motorStartRegion, PT_U16, &_data.motorStartRegion, &_defaults.motorStartRegion},
-		{(const __FlashStringHelper *)n_compassCorrectionDeg, PT_I16, &_data.compassCorrectionDeg, &_defaults.compassCorrectionDeg},
 		{(const __FlashStringHelper *)n_headingMode, PT_U8, &_data.headingMode, &_defaults.headingMode},
+		{(const __FlashStringHelper *)n_hdgExtTimeoutMs, PT_U16, &_data.hdgExtTimeoutMs, &_defaults.hdgExtTimeoutMs},
+		{(const __FlashStringHelper *)n_hdgGpsBlend, PT_FLOAT, &_data.hdgGpsBlend, &_defaults.hdgGpsBlend},
 	};
 	return entries;
 }
 
 size_t ConfigStore::tableSize()
 {
-	return 30; // keep in sync with entries above
+	return 29; // keep in sync with entries above
 }
 
 // ---------------- Metadata (schema) ----------------
@@ -221,10 +215,10 @@ static const char u_none[] PROGMEM = "";
 static const char u_deg[] PROGMEM = "deg";
 static const char u_frac[] PROGMEM = "frac";
 static const char u_us[] PROGMEM = "us";
+static const char u_ms[] PROGMEM = "ms";
 static const char d_rev[] PROGMEM = "Invert motor direction";
 static const char d_expo[] PROGMEM = "Output expo 0..1000";
 static const char d_hold[] PROGMEM = "Enable heading hold";
-static const char d_compass_corr[] PROGMEM = "Compass mounting correction";
 static const char d_hdb[] PROGMEM = "Heading deadband";
 static const char d_pid[] PROGMEM = "Heading PID gain";
 static const char d_cmdmax[] PROGMEM = "Max yaw cmd";
@@ -239,12 +233,12 @@ static const char d_dead[] PROGMEM = "Input deadband";
 static const char d_stale[] PROGMEM = "Stale timeout";
 static const char d_airg[] PROGMEM = "Air gain per cycle";
 static const char d_hdgg[] PROGMEM = "Heading gain per cycle";
-static const char d_boost_trig[] PROGMEM = "Boost trigger x deadband";
-static const char d_boost_max[] PROGMEM = "Max boost multiplier";
 static const char d_mstart[] PROGMEM = "Motor start offset";
 static const char d_mscale[] PROGMEM = "Motor scale";
 static const char d_mregion[] PROGMEM = "Start region";
-static const char d_headmode[] PROGMEM = "0=NDOF hybrid 1=IMUPLUS";
+static const char d_headmode[] PROGMEM = "0=FUSION 1=GYRO 2=GPS";
+static const char d_ext_timeout[] PROGMEM = "GPS heading timeout";
+static const char d_gps_blend[] PROGMEM = "GPS blend per sample";
 
 static const ConfigStore::Meta kMeta[] = {
 	{(const __FlashStringHelper *)n_reverseLeft, ConfigStore::PT_U8, 0, 1, 1, (const __FlashStringHelper *)u_bool, (const __FlashStringHelper *)d_rev},
@@ -268,15 +262,14 @@ static const ConfigStore::Meta kMeta[] = {
 	{(const __FlashStringHelper *)n_staleTimeoutMs, ConfigStore::PT_U16, 20, 2000, 10, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_stale},
 	{(const __FlashStringHelper *)n_airGainPerCycle, ConfigStore::PT_I16, 0, 200, 1, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_airg},
 	{(const __FlashStringHelper *)n_hdgGainPerCycle, ConfigStore::PT_I16, 0, 200, 1, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_hdgg},
-	{(const __FlashStringHelper *)n_headBoostTriggerMult, ConfigStore::PT_FLOAT, 1.0f, 5.0f, 0.1f, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_boost_trig},
-	{(const __FlashStringHelper *)n_headMaxBoost, ConfigStore::PT_FLOAT, 1.0f, 2.0f, 0.01f, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_boost_max},
 	{(const __FlashStringHelper *)n_motorStartUsL, ConfigStore::PT_U16, 0, 200, 1, (const __FlashStringHelper *)u_us, (const __FlashStringHelper *)d_mstart},
 	{(const __FlashStringHelper *)n_motorStartUsR, ConfigStore::PT_U16, 0, 200, 1, (const __FlashStringHelper *)u_us, (const __FlashStringHelper *)d_mstart},
 	{(const __FlashStringHelper *)n_motorScaleL, ConfigStore::PT_FLOAT, 0.5f, 1.5f, 0.01f, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_mscale},
 	{(const __FlashStringHelper *)n_motorScaleR, ConfigStore::PT_FLOAT, 0.5f, 1.5f, 0.01f, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_mscale},
 	{(const __FlashStringHelper *)n_motorStartRegion, ConfigStore::PT_U16, 0, 400, 1, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_mregion},
-	{(const __FlashStringHelper *)n_compassCorrectionDeg, ConfigStore::PT_I16, 0, 359, 1, (const __FlashStringHelper *)u_deg, (const __FlashStringHelper *)d_compass_corr},
-	{(const __FlashStringHelper *)n_headingMode, ConfigStore::PT_U8, 0, 1, 1, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_headmode},
+	{(const __FlashStringHelper *)n_headingMode, ConfigStore::PT_U8, 0, 2, 1, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_headmode},
+	{(const __FlashStringHelper *)n_hdgExtTimeoutMs, ConfigStore::PT_U16, 500, 10000, 100, (const __FlashStringHelper *)u_ms, (const __FlashStringHelper *)d_ext_timeout},
+	{(const __FlashStringHelper *)n_hdgGpsBlend, ConfigStore::PT_FLOAT, 0.0f, 1.0f, 0.01f, (const __FlashStringHelper *)u_frac, (const __FlashStringHelper *)d_gps_blend},
 };
 
 const ConfigStore::Meta *ConfigStore::metaTable() { return kMeta; }
@@ -323,7 +316,7 @@ ConfigStore::Entry *ConfigStore::find(const char *name)
 
 // EEPROM layout: [0..3] signature 'K','C','1','C'  [4] version  [5..] ConfigData binary
 static const uint8_t CFG_SIGNATURE[4] = {'K', 'C', '1', 'C'};
-static const uint8_t CFG_VERSION = 4; // No bump needed - compass_correction_deg added at end (binary compatible)
+static const uint8_t CFG_VERSION = 5; // v5 (KC2): removed boost/compass-correction params, added hdg_ext_timeout_ms + hdg_gps_blend; loads defaults over v4
 
 void ConfigStore::begin()
 {
