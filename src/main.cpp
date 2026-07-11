@@ -1726,6 +1726,10 @@ void setup()
 	// Initialize BNO055 (always compiled; runtime usage conditioned by headingHoldEnabled())
 	Wire.begin();
 	Wire.setClock(400000); // Use 400kHz I2C for better reliability
+	// Never let a flaky/absent BNO055 hang the I2C bus and stall the 20ms control
+	// loop (which would also freeze motors and starve the serial link). 3ms timeout,
+	// reset TWI on timeout so the bus recovers on the next read.
+	Wire.setWireTimeout(3000, true);
 	g_bnoOk = bnoBeginAuto();
 	if (g_bnoOk)
 	{
@@ -1895,9 +1899,11 @@ void loop()
 
 	RcInputs rc = readRc();
 
-	// Keep the heading estimate fresh every loop, in every mode, so gyro
-	// integration never gaps and heading is valid the moment hold is engaged.
-	if (ConfigStore::headingHoldEnabled())
+	// Integrate the gyro heading only while armed. When disarmed (e.g. sitting
+	// connected to the app for tuning) we skip all BNO055 I2C traffic so the
+	// serial link stays fully responsive; heading is re-established on the first
+	// armed loop, before hold can be engaged.
+	if (g_armed && ConfigStore::headingHoldEnabled())
 		updateHeading();
 
 	// Failsafe with debounce on invalid RC
