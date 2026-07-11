@@ -481,7 +481,10 @@ static bool readGyroRateZ(float &rateOut)
 // Sources by heading_mode: 0 = FUSION (gyro corrected toward external GPS course),
 // 1 = GYRO (integration only, drifts 1-2 deg/min), 2 = GPS (raw external heading).
 // The magnetometer is never used.
-static void updateHeading()
+// imuAllowed=false (disarmed) restricts to the GPS-only path: no BNO055 I2C
+// traffic at all, but the external GPS heading still feeds telemetry so the
+// app's compass dial works on the bench.
+static void updateHeading(bool imuAllowed)
 {
 	uint32_t now = millis();
 	uint8_t headMode = ConfigStore::headingMode();
@@ -494,8 +497,8 @@ static void updateHeading()
 
 	g_gyroRateValid = false;
 
-	// Raw-GPS source: explicit mode 2, or BNO055 dead/absent
-	if (headMode == 2 || !g_bnoOk)
+	// Raw-GPS source: explicit mode 2, BNO055 dead/absent, or IMU not allowed (disarmed)
+	if (headMode == 2 || !g_bnoOk || !imuAllowed)
 	{
 		if (gpsFresh)
 		{
@@ -1912,14 +1915,16 @@ void loop()
 
 	RcInputs rc = readRc();
 
-	// Integrate the gyro heading only while armed. When disarmed (e.g. sitting
-	// connected to the app for tuning) we touch no BNO055 I2C at all, so the serial
-	// link stays fully responsive; the sensor is brought up and heading established
-	// on the first armed loop, before hold can be engaged.
-	if (g_armed && ConfigStore::headingHoldEnabled())
+	// Heading estimate every loop. Gyro/I2C work only happens while armed: when
+	// disarmed (e.g. connected to the app for tuning/bench tests) no BNO055 I2C
+	// runs at all so the serial link stays fully responsive, but the GPS-only
+	// path still runs so the external heading shows on the app's compass dial.
+	// The sensor is brought up on the first armed loop, before hold can engage.
+	if (ConfigStore::headingHoldEnabled())
 	{
-		initBnoIfNeeded();
-		updateHeading();
+		if (g_armed)
+			initBnoIfNeeded();
+		updateHeading(g_armed);
 	}
 
 	// Failsafe with debounce on invalid RC
