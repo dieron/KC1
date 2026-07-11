@@ -33,7 +33,7 @@
 #define KC1_VER_PATCH 0
 #endif
 #ifndef KC1_VER_HOTFIX
-#define KC1_VER_HOTFIX 0
+#define KC1_VER_HOTFIX 1
 #endif
 
 // Stringify helpers
@@ -339,6 +339,7 @@ enum HeadingSrc : uint8_t
 // BNO055 and heading-hold state
 static Adafruit_BNO055 g_bno = Adafruit_BNO055(55, 0x28);
 static bool g_bnoOk = false;
+static bool g_bnoInitAttempted = false;	   // BNO init is deferred out of setup() to the first armed loop
 static uint8_t g_bnoGyroCalib = 0;		   // 0-3: gyroscope calibration level
 static uint32_t g_lastBnoReadMs = 0;	   // track last successful read
 static uint16_t g_bnoReadFailures = 0;	   // consecutive read failures
@@ -442,6 +443,24 @@ static void checkBnoCalibration()
 	uint8_t sys, gyro, accel, mag;
 	g_bno.getCalibration(&sys, &gyro, &accel, &mag);
 	g_bnoGyroCalib = gyro; // Only the gyro matters in IMUPLUS-based heading
+}
+
+// Deferred BNO055 bring-up. Called from the main loop the first time heading is
+// actually needed (armed + feature enabled), never from setup(), so a sensor that
+// locks the I2C bus can never stall boot or the serial link while disarmed.
+static void initBnoIfNeeded()
+{
+	if (g_bnoInitAttempted)
+		return;
+	g_bnoInitAttempted = true;
+	g_bnoOk = bnoBeginAuto();
+	if (g_bnoOk)
+	{
+		bnoConfigure();
+		checkBnoCalibration();
+		g_lastHeadingChangeMs = millis();
+		g_lastGyroIntegrateMs = millis();
+	}
 }
 
 // Read raw gyro Z rate for our own integration (degrees/second)
@@ -1723,21 +1742,15 @@ void setup()
 	escR.attach(ESC_R_PIN, 1000, 2000);
 	writeEscOutputsUs(1500, 1500); // disarmed neutral
 
-	// Initialize BNO055 (always compiled; runtime usage conditioned by headingHoldEnabled())
+	// Configure the I2C peripheral, but do NOT talk to the BNO055 here. A sensor
+	// that locks the I2C bus (e.g. phantom-powered when running on USB with the
+	// battery off) must never be able to hang setup() before the main loop and
+	// serial link come up. The BNO is brought up lazily on the first armed loop
+	// (initBnoIfNeeded), so the controller always boots and stays responsive while
+	// disarmed - which is when it is connected for tuning.
 	Wire.begin();
 	Wire.setClock(400000); // Use 400kHz I2C for better reliability
-	// Never let a flaky/absent BNO055 hang the I2C bus and stall the 20ms control
-	// loop (which would also freeze motors and starve the serial link). 3ms timeout,
-	// reset TWI on timeout so the bus recovers on the next read.
-	Wire.setWireTimeout(3000, true);
-	g_bnoOk = bnoBeginAuto();
-	if (g_bnoOk)
-	{
-		bnoConfigure();
-		delay(100); // Allow sensor to stabilize
-		checkBnoCalibration();
-		g_lastHeadingChangeMs = millis();
-	}
+	Wire.setWireTimeout(3000, true); // 3ms bus timeout, reset TWI on timeout
 }
 
 static void maybeArmOrSwitchMode(const RcInputs &rc)
@@ -1900,11 +1913,14 @@ void loop()
 	RcInputs rc = readRc();
 
 	// Integrate the gyro heading only while armed. When disarmed (e.g. sitting
-	// connected to the app for tuning) we skip all BNO055 I2C traffic so the
-	// serial link stays fully responsive; heading is re-established on the first
-	// armed loop, before hold can be engaged.
+	// connected to the app for tuning) we touch no BNO055 I2C at all, so the serial
+	// link stays fully responsive; the sensor is brought up and heading established
+	// on the first armed loop, before hold can be engaged.
 	if (g_armed && ConfigStore::headingHoldEnabled())
+	{
+		initBnoIfNeeded();
 		updateHeading();
+	}
 
 	// Failsafe with debounce on invalid RC
 	if (!rc.valid)
