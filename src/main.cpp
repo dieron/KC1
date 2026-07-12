@@ -33,7 +33,7 @@
 #define KC1_VER_PATCH 0
 #endif
 #ifndef KC1_VER_HOTFIX
-#define KC1_VER_HOTFIX 1
+#define KC1_VER_HOTFIX 2
 #endif
 
 // Stringify helpers
@@ -339,12 +339,11 @@ enum HeadingSrc : uint8_t
 // BNO055 and heading-hold state
 static Adafruit_BNO055 g_bno = Adafruit_BNO055(55, 0x28);
 static bool g_bnoOk = false;
-static bool g_bnoInitAttempted = false;	   // BNO init is deferred out of setup() to the first armed loop
-static uint8_t g_bnoGyroCalib = 0;		   // 0-3: gyroscope calibration level
-static uint32_t g_lastBnoReadMs = 0;	   // track last successful read
-static uint16_t g_bnoReadFailures = 0;	   // consecutive read failures
-static float g_lastValidHeading = 0.0f;	   // last known good heading
-static uint32_t g_lastHeadingChangeMs = 0; // when heading last changed significantly
+static bool g_bnoInitAttempted = false; // BNO init is deferred out of setup() to the first armed loop
+static uint8_t g_bnoAddr = 0x28;		// detected I2C address (0x28 or 0x29)
+static uint8_t g_bnoGyroCalib = 0;		// 0-3: gyroscope calibration level
+static uint32_t g_lastBnoReadMs = 0;	// track last successful read
+static uint16_t g_bnoReadFailures = 0;	// consecutive read failures
 static bool g_headingHoldActive = false;
 static float g_headingTargetDeg = 0.0f; // 0..360
 static float g_headErrInt = 0.0f;
@@ -398,11 +397,15 @@ static float shortestDiffDeg(float target, float current)
 static bool bnoBeginAuto()
 {
 	if (g_bno.begin())
+	{
+		g_bnoAddr = 0x28;
 		return true;
+	}
 	Adafruit_BNO055 alt(55, 0x29);
 	if (alt.begin())
 	{
 		g_bno = alt;
+		g_bnoAddr = 0x29;
 		return true;
 	}
 	return false;
@@ -420,22 +423,6 @@ static void bnoConfigure()
 	g_lastGyroIntegrateMs = millis();
 }
 
-static bool bnoReset()
-{
-	// Attempt to reset the BNO055 by reinitializing
-	g_bnoOk = false;
-	delay(50);
-
-	if (!bnoBeginAuto())
-		return false;
-
-	bnoConfigure();
-	g_bnoOk = true;
-	g_bnoReadFailures = 0;
-	g_lastHeadingChangeMs = millis();
-	return true;
-}
-
 static void checkBnoCalibration()
 {
 	if (!g_bnoOk)
@@ -448,6 +435,10 @@ static void checkBnoCalibration()
 // Deferred BNO055 bring-up. Called from the main loop the first time heading is
 // actually needed (armed + feature enabled), never from setup(), so a sensor that
 // locks the I2C bus can never stall boot or the serial link while disarmed.
+// One attempt only: a sensor that later dies is never automatically re-initialized
+// (Adafruit begin() contains an unbounded wait that can hang the firmware on a
+// wedged chip) - the firmware degrades to the GPS heading source instead.
+// HEAD RESET explicitly re-arms this attempt.
 static void initBnoIfNeeded()
 {
 	if (g_bnoInitAttempted)
@@ -458,21 +449,26 @@ static void initBnoIfNeeded()
 	{
 		bnoConfigure();
 		checkBnoCalibration();
-		g_lastHeadingChangeMs = millis();
 		g_lastGyroIntegrateMs = millis();
 	}
 }
 
-// Read raw gyro Z rate for our own integration (degrees/second)
+// Read raw gyro Z rate for our own integration (degrees/second).
+// Reads the BNO055 GYR_DATA_Z registers directly over Wire instead of going
+// through the Adafruit getVector() chain: this runs every 20 ms loop while
+// armed, and the shallow call depth matters on the Uno's small stack.
 static bool readGyroRateZ(float &rateOut)
 {
 	if (!g_bnoOk)
 		return false;
-	imu::Vector<3> gyro = g_bno.getVector(Adafruit_BNO055::VECTOR_GYROSCOPE);
-	float z = gyro.z(); // degrees/second around Z axis
-	if (isnan(z))
+	Wire.beginTransmission(g_bnoAddr);
+	Wire.write(0x18); // GYR_DATA_Z_LSB (page 0)
+	if (Wire.endTransmission(false) != 0)
 		return false;
-	rateOut = z;
+	if (Wire.requestFrom(g_bnoAddr, (uint8_t)2) != 2)
+		return false;
+	int16_t raw = (int16_t)(Wire.read() | (Wire.read() << 8));
+	rateOut = raw / 16.0f; // 16 LSB per deg/s (dps units)
 	return true;
 }
 
@@ -527,7 +523,13 @@ static void updateHeading(bool imuAllowed)
 	{
 		g_bnoReadFailures++;
 		if (g_bnoReadFailures > 20)
-			bnoReset();
+		{
+			// Sensor is gone: mark it dead and degrade to the GPS source. Never
+			// auto-reinit here - Adafruit begin() can hang forever on a wedged
+			// chip. HEAD RESET re-arms the deferred init explicitly.
+			g_bnoOk = false;
+			Serial.println(F("WARN bno_dead"));
+		}
 		// Gyro read failed this cycle; fall back to raw GPS if available
 		if (gpsFresh)
 		{
@@ -578,28 +580,9 @@ static void updateHeading(bool imuAllowed)
 		g_headingSrc = HSRC_GYRO;
 	}
 
-	float h = g_gyroHeadingDeg;
-
-	// Detect stuck sensor: if heading hasn't changed by more than 0.5° in 60 seconds
-	float diff = fabsf(h - g_lastValidHeading);
-	if (diff > 180.0f)
-		diff = 360.0f - diff; // Handle wrap
-	if (diff > 0.5f)
-	{
-		g_lastHeadingChangeMs = now;
-		g_lastValidHeading = h;
-	}
-	else if (now - g_lastHeadingChangeMs > 60000)
-	{
-		bnoReset();
-		g_headingSrc = HSRC_NONE;
-		g_curHeadingValid = false;
-		return;
-	}
-
 	g_bnoReadFailures = 0;
 	g_lastBnoReadMs = now;
-	g_curHeadingDeg = h;
+	g_curHeadingDeg = g_gyroHeadingDeg;
 	g_curHeadingValid = true;
 }
 
@@ -1548,23 +1531,13 @@ static void processLine(char *line)
 		}
 		if (icmp(sub, "RESET") == 0)
 		{
-			// Force compass sensor reset
-			if (g_bnoOk)
-			{
-				Serial.println(F("Resetting BNO055..."));
-				if (bnoReset())
-				{
-					Serial.println(F("HEAD RESET OK"));
-				}
-				else
-				{
-					replyErr(F("reset failed"));
-				}
-			}
-			else
-			{
-				replyErr(F("no BNO055"));
-			}
+			// Re-arm the deferred BNO055 init: the sensor is re-detected and
+			// configured on the next armed loop (never inline here, and never
+			// automatically - see initBnoIfNeeded).
+			g_bnoOk = false;
+			g_bnoInitAttempted = false;
+			g_bnoReadFailures = 0;
+			replyOk();
 			return;
 		}
 		if (icmp(sub, "EXT") == 0)

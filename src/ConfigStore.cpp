@@ -167,9 +167,10 @@ static const char n_headingMode[] PROGMEM = "heading_mode";
 static const char n_hdgExtTimeoutMs[] PROGMEM = "hdg_ext_timeout_ms";
 static const char n_hdgGpsBlend[] PROGMEM = "hdg_gps_blend";
 
-ConfigStore::ConfigStore::Entry *ConfigStore::table()
+const ConfigStore::Entry *ConfigStore::table()
 {
-	static Entry entries[] = {
+	// PROGMEM: 29 x 7 bytes that must not occupy RAM (stack headroom is scarce).
+	static const Entry entries[] PROGMEM = {
 		{(const __FlashStringHelper *)n_reverseLeft, PT_U8, &_data.reverseLeft, &_defaults.reverseLeft},
 		{(const __FlashStringHelper *)n_reverseRight, PT_U8, &_data.reverseRight, &_defaults.reverseRight},
 		{(const __FlashStringHelper *)n_motorExpoL, PT_U16, &_data.motorExpoL, &_defaults.motorExpoL},
@@ -240,7 +241,8 @@ static const char d_headmode[] PROGMEM = "0=FUSION 1=GYRO 2=GPS";
 static const char d_ext_timeout[] PROGMEM = "GPS heading timeout";
 static const char d_gps_blend[] PROGMEM = "GPS blend per sample";
 
-static const ConfigStore::Meta kMeta[] = {
+// PROGMEM: 29 x 19 bytes (~550 B) that must not occupy RAM.
+static const ConfigStore::Meta kMeta[] PROGMEM = {
 	{(const __FlashStringHelper *)n_reverseLeft, ConfigStore::PT_U8, 0, 1, 1, (const __FlashStringHelper *)u_bool, (const __FlashStringHelper *)d_rev},
 	{(const __FlashStringHelper *)n_reverseRight, ConfigStore::PT_U8, 0, 1, 1, (const __FlashStringHelper *)u_bool, (const __FlashStringHelper *)d_rev},
 	{(const __FlashStringHelper *)n_motorExpoL, ConfigStore::PT_U16, 0, 1000, 1, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_expo},
@@ -275,19 +277,20 @@ static const ConfigStore::Meta kMeta[] = {
 const ConfigStore::Meta *ConfigStore::metaTable() { return kMeta; }
 size_t ConfigStore::metaSize() { return sizeof(kMeta) / sizeof(kMeta[0]); }
 
-const ConfigStore::Meta *ConfigStore::findMeta(const char *name)
+bool ConfigStore::findMeta(const char *name, Meta &out)
 {
 	if (!name)
-		return nullptr;
+		return false;
 	for (size_t i = 0, n = metaSize(); i < n; ++i)
 	{
+		memcpy_P(&out, &kMeta[i], sizeof(Meta));
 		char buf[26];
-		strncpy_P(buf, (PGM_P)kMeta[i].name, sizeof(buf) - 1);
+		strncpy_P(buf, (PGM_P)out.name, sizeof(buf) - 1);
 		buf[sizeof(buf) - 1] = '\0';
 		if (strcmp(buf, name) == 0)
-			return &kMeta[i];
+			return true;
 	}
-	return nullptr;
+	return false;
 }
 
 void ConfigStore::loadDefaultsIntoData()
@@ -296,22 +299,23 @@ void ConfigStore::loadDefaultsIntoData()
 	_dirty = true;
 }
 
-ConfigStore::Entry *ConfigStore::find(const char *name)
+bool ConfigStore::find(const char *name, Entry &out)
 {
 	if (!name)
-		return nullptr;
-	Entry *ents = table();
+		return false;
+	const Entry *ents = table();
 	size_t n = tableSize();
 	for (size_t i = 0; i < n; ++i)
 	{
+		memcpy_P(&out, &ents[i], sizeof(Entry));
 		// Compare PROGMEM string with RAM name
 		char buf[26]; // names are short
-		strncpy_P(buf, (PGM_P)ents[i].name, sizeof(buf) - 1);
+		strncpy_P(buf, (PGM_P)out.name, sizeof(buf) - 1);
 		buf[sizeof(buf) - 1] = '\0';
 		if (strcmp(buf, name) == 0)
-			return &ents[i];
+			return true;
 	}
-	return nullptr;
+	return false;
 }
 
 // EEPROM layout: [0..3] signature 'K','C','1','C'  [4] version  [5..] ConfigData binary
@@ -372,30 +376,29 @@ size_t ConfigStore::count() { return tableSize(); }
 
 const __FlashStringHelper *ConfigStore::nameAt(size_t idx)
 {
-	Entry *ents = table();
 	if (idx >= tableSize())
 		return nullptr;
-	return ents[idx].name;
+	return (const __FlashStringHelper *)pgm_read_ptr(&table()[idx].name);
 }
 
 bool ConfigStore::get(const char *name, float &outVal)
 {
-	Entry *e = find(name);
-	if (!e)
+	Entry e;
+	if (!find(name, e))
 		return false;
-	switch (e->type)
+	switch (e.type)
 	{
 	case PT_U8:
-		outVal = *(uint8_t *)e->valuePtr;
+		outVal = *(uint8_t *)e.valuePtr;
 		break;
 	case PT_U16:
-		outVal = *(uint16_t *)e->valuePtr;
+		outVal = *(uint16_t *)e.valuePtr;
 		break;
 	case PT_I16:
-		outVal = *(int16_t *)e->valuePtr;
+		outVal = *(int16_t *)e.valuePtr;
 		break;
 	case PT_FLOAT:
-		outVal = *(float *)e->valuePtr;
+		outVal = *(float *)e.valuePtr;
 		break;
 	default:
 		return false;
@@ -407,36 +410,36 @@ static long lroundf_safe(float v) { return (long)(v >= 0 ? v + 0.5f : v - 0.5f);
 
 bool ConfigStore::set(const char *name, float newVal)
 {
-	Entry *e = find(name);
-	if (!e)
+	Entry e;
+	if (!find(name, e))
 		return false;
 	// Apply metadata constraints if available (min/max and optional step quantization)
-	const Meta *m = findMeta(name);
-	if (m)
+	Meta m;
+	if (findMeta(name, m))
 	{
 		// Clamp to [min,max]
-		if (newVal < m->minVal)
-			newVal = m->minVal;
-		if (newVal > m->maxVal)
-			newVal = m->maxVal;
+		if (newVal < m.minVal)
+			newVal = m.minVal;
+		if (newVal > m.maxVal)
+			newVal = m.maxVal;
 		// Quantize to step if meaningful
-		float step = m->step;
+		float step = m.step;
 		if (step > 0.0f)
 		{
-			float base = m->minVal;
+			float base = m.minVal;
 			long k = (long)((newVal - base) / step + 0.5f);
 			newVal = base + k * step;
 		}
 	}
 	bool changed = false;
-	switch (e->type)
+	switch (e.type)
 	{
 	case PT_U8:
 	{
 		uint8_t nv = (uint8_t)constrain(lroundf_safe(newVal), 0L, 255L);
-		if (*(uint8_t *)e->valuePtr != nv)
+		if (*(uint8_t *)e.valuePtr != nv)
 		{
-			*(uint8_t *)e->valuePtr = nv;
+			*(uint8_t *)e.valuePtr = nv;
 			changed = true;
 		}
 		break;
@@ -444,9 +447,9 @@ bool ConfigStore::set(const char *name, float newVal)
 	case PT_U16:
 	{
 		uint16_t nv = (uint16_t)constrain(lroundf_safe(newVal), 0L, 65535L);
-		if (*(uint16_t *)e->valuePtr != nv)
+		if (*(uint16_t *)e.valuePtr != nv)
 		{
-			*(uint16_t *)e->valuePtr = nv;
+			*(uint16_t *)e.valuePtr = nv;
 			changed = true;
 		}
 		break;
@@ -455,9 +458,9 @@ bool ConfigStore::set(const char *name, float newVal)
 	{
 		long nvL = constrain(lroundf_safe(newVal), -32768L, 32767L);
 		int16_t nv = (int16_t)nvL;
-		if (*(int16_t *)e->valuePtr != nv)
+		if (*(int16_t *)e.valuePtr != nv)
 		{
-			*(int16_t *)e->valuePtr = nv;
+			*(int16_t *)e.valuePtr = nv;
 			changed = true;
 		}
 		break;
@@ -465,9 +468,9 @@ bool ConfigStore::set(const char *name, float newVal)
 	case PT_FLOAT:
 	{
 		float nv = newVal;
-		if (*(float *)e->valuePtr != nv)
+		if (*(float *)e.valuePtr != nv)
 		{
-			*(float *)e->valuePtr = nv;
+			*(float *)e.valuePtr = nv;
 			changed = true;
 		}
 		break;
@@ -485,28 +488,30 @@ bool ConfigStore::set(const char *name, float newVal)
 
 void ConfigStore::list(Stream &s)
 {
-	Entry *ents = table();
+	const Entry *ents = table();
 	size_t n = tableSize();
 	for (size_t i = 0; i < n; i++)
 	{
+		Entry e;
+		memcpy_P(&e, &ents[i], sizeof(Entry));
 		char nameBuf[26];
-		strncpy_P(nameBuf, (PGM_P)ents[i].name, sizeof(nameBuf) - 1);
+		strncpy_P(nameBuf, (PGM_P)e.name, sizeof(nameBuf) - 1);
 		nameBuf[sizeof(nameBuf) - 1] = '\0';
 		s.print(nameBuf);
 		s.print('=');
-		switch (ents[i].type)
+		switch (e.type)
 		{
 		case PT_U8:
-			s.println(*(uint8_t *)ents[i].valuePtr);
+			s.println(*(uint8_t *)e.valuePtr);
 			break;
 		case PT_U16:
-			s.println(*(uint16_t *)ents[i].valuePtr);
+			s.println(*(uint16_t *)e.valuePtr);
 			break;
 		case PT_I16:
-			s.println(*(int16_t *)ents[i].valuePtr);
+			s.println(*(int16_t *)e.valuePtr);
 			break;
 		case PT_FLOAT:
-			s.println(*(float *)ents[i].valuePtr, 4);
+			s.println(*(float *)e.valuePtr, 4);
 			break;
 		default:
 			s.println('?');
@@ -526,14 +531,14 @@ static void printNameFromFlash(Stream &s, const __FlashStringHelper *f)
 
 bool ConfigStore::metaOne(Stream &s, const char *name)
 {
-	const Meta *m = findMeta(name);
-	if (!m)
+	Meta m;
+	if (!findMeta(name, m))
 		return false;
 	// Emit: META name=... type=U16 def=<default> min=<..> max=<..> step=<..> units=.. desc=".."
 	s.print(F("META "));
 	s.print(name);
 	s.print(F(" type="));
-	switch (m->type)
+	switch (m.type)
 	{
 	case PT_U8:
 		s.print(F("U8"));
@@ -553,39 +558,37 @@ bool ConfigStore::metaOne(Stream &s, const char *name)
 	}
 	// default value from defaults struct matching Entry
 	float defVal = 0;
-	float curVal = 0;
-	get(name, curVal);
-	Entry *e = find(name);
-	if (e)
+	Entry e;
+	if (find(name, e))
 	{
-		switch (e->type)
+		switch (e.type)
 		{
 		case PT_U8:
-			defVal = *(uint8_t *)e->defaultPtr;
+			defVal = *(uint8_t *)e.defaultPtr;
 			break;
 		case PT_U16:
-			defVal = *(uint16_t *)e->defaultPtr;
+			defVal = *(uint16_t *)e.defaultPtr;
 			break;
 		case PT_I16:
-			defVal = *(int16_t *)e->defaultPtr;
+			defVal = *(int16_t *)e.defaultPtr;
 			break;
 		case PT_FLOAT:
-			defVal = *(float *)e->defaultPtr;
+			defVal = *(float *)e.defaultPtr;
 			break;
 		}
 	}
 	s.print(F(" def="));
 	s.print(defVal, 4);
 	s.print(F(" min="));
-	s.print(m->minVal, 4);
+	s.print(m.minVal, 4);
 	s.print(F(" max="));
-	s.print(m->maxVal, 4);
+	s.print(m.maxVal, 4);
 	s.print(F(" step="));
-	s.print(m->step, 4);
+	s.print(m.step, 4);
 	s.print(F(" units="));
-	printNameFromFlash(s, m->units);
+	printNameFromFlash(s, m.units);
 	s.print(F(" desc=\""));
-	printNameFromFlash(s, m->desc);
+	printNameFromFlash(s, m.desc);
 	s.print(F("\""));
 	s.println();
 	return true;
@@ -596,7 +599,7 @@ void ConfigStore::metaAll(Stream &s)
 	for (size_t i = 0, n = metaSize(); i < n; ++i)
 	{
 		char nameBuf[26];
-		strncpy_P(nameBuf, (PGM_P)kMeta[i].name, sizeof(nameBuf) - 1);
+		strncpy_P(nameBuf, (PGM_P)pgm_read_ptr(&kMeta[i].name), sizeof(nameBuf) - 1);
 		nameBuf[sizeof(nameBuf) - 1] = '\0';
 		(void)metaOne(s, nameBuf);
 	}
@@ -625,27 +628,28 @@ void ConfigStore::metaJson(Stream &s)
 	{
 		if (i)
 			s.print(',');
-		const Meta &m = kMeta[i];
+		Meta m;
+		memcpy_P(&m, &kMeta[i], sizeof(Meta));
 		char nameBuf[26];
 		strncpy_P(nameBuf, (PGM_P)m.name, sizeof(nameBuf) - 1);
 		nameBuf[sizeof(nameBuf) - 1] = '\0';
-		Entry *e = find(nameBuf);
+		Entry e;
 		float defVal = 0;
-		if (e)
+		if (find(nameBuf, e))
 		{
-			switch (e->type)
+			switch (e.type)
 			{
 			case PT_U8:
-				defVal = *(uint8_t *)e->defaultPtr;
+				defVal = *(uint8_t *)e.defaultPtr;
 				break;
 			case PT_U16:
-				defVal = *(uint16_t *)e->defaultPtr;
+				defVal = *(uint16_t *)e.defaultPtr;
 				break;
 			case PT_I16:
-				defVal = *(int16_t *)e->defaultPtr;
+				defVal = *(int16_t *)e.defaultPtr;
 				break;
 			case PT_FLOAT:
-				defVal = *(float *)e->defaultPtr;
+				defVal = *(float *)e.defaultPtr;
 				break;
 			}
 		}

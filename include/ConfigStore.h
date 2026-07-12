@@ -153,10 +153,12 @@ private:
 	static const ConfigData _defaults; // compile-time defaults
 	static bool _dirty;				   // pending changes
 	static void loadDefaultsIntoData();
-	static Entry *table();
+	// Entry/Meta tables live in PROGMEM (flash) to keep ~750 B out of scarce RAM;
+	// lookups copy one record onto the stack via memcpy_P.
+	static const Entry *table(); // PROGMEM array
 	static size_t tableSize();
-	static Entry *find(const char *name);
-	static const Meta *metaTable();
+	static bool find(const char *name, Entry &out);
+	static const Meta *metaTable(); // PROGMEM array
 	static size_t metaSize();
-	static const Meta *findMeta(const char *name);
+	static bool findMeta(const char *name, Meta &out);
 };
