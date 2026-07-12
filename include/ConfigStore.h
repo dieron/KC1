@@ -107,6 +107,9 @@ public:
 	static uint16_t hdgExtTimeoutMs() { return _data.hdgExtTimeoutMs; }
 	// Fraction of gyro->GPS heading error corrected per new GPS sample in FUSION mode (0..1).
 	static float hdgGpsBlend() { return _data.hdgGpsBlend; }
+	// Minimum yaw correction magnitude applied while outside the heading deadband
+	// (command units). Makes corrections decisive instead of weak prolonged nudges.
+	static uint16_t hdgMinCorr() { return _data.hdgMinCorr; }
 
 private:
 	struct ConfigData
@@ -140,6 +143,7 @@ private:
 		uint8_t headingMode;		  // 0 = FUSION (gyro+GPS), 1 = GYRO only, 2 = GPS raw
 		uint16_t hdgExtTimeoutMs;	  // external GPS heading freshness timeout (ms)
 		float hdgGpsBlend;			  // fraction of gyro->GPS error corrected per GPS sample
+		uint16_t hdgMinCorr;		  // minimum yaw correction outside deadband (command units)
 	};
 	struct Entry
 	{

@@ -1,5 +1,19 @@
 # KC1 Serial Configuration & Telemetry API (v3 / KC2)
 
+## Changed in 0.5.1.0 (PID v2)
+
+- New `hdg_min_corr` (U16, 0-500, default 180): outside the deadband the yaw
+  correction magnitude is never below this — corrections are short decisive
+  impulses (the gyro D-term brakes the turn) instead of weak prolonged nudges.
+- Inside the deadband the **integral trim keeps being applied** to the motors
+  (steady correction against wind/asymmetric thrust); the integrator is no
+  longer bled to zero on reaching the target (only a slow ~30 s fade).
+- `head_kp` range extended to 0-30, `head_kd` to 0-10.
+- `TELEM HEADING` gained `i2cerr=` (last gyro-read I2C error: 0 ok, 2/3 NACK,
+  5 bus timeout, 9 short read).
+- **EEPROM config version bumped to v6: flashing 0.5.1.x resets parameters to
+  defaults** — re-apply a saved bank from the app afterwards.
+
 Baud: 9600 8N1
 Line endings: LF or CRLF (both terminate). Prompt: `>` after each processed line.
 Commands: Case-insensitive. Tokens separated by one or more spaces or tabs.
@@ -93,9 +107,9 @@ Names correspond exactly to internal storage fields (snake_case). All parameters
 | heading_hold_en      | U8   | 0    | 1      | 1    | 1       | Master enable for heading hold feature                 |
 | heading_mode         | U8   | 0    | 2      | 1    | 0       | 0=FUSION (gyro+GPS), 1=GYRO only, 2=GPS raw            |
 | heading_deadband_deg | F32  | 0.0  | 30.0   | 0.1  | 5.0     | Error band disabling corrections / bleeding integrator |
-| head_kp              | F32  | 0.0  | 10.0   | 0.05 | 3.5     | Proportional gain deg -> command units                 |
+| head_kp              | F32  | 0.0  | 30.0   | 0.05 | 3.5     | Proportional gain deg -> command units                 |
 | head_ki              | F32  | 0.0  | 2.0    | 0.01 | 0.05    | Integral gain deg\*s -> command                        |
-| head_kd              | F32  | 0.0  | 5.0    | 0.01 | 0.8     | Derivative gain deg/s -> command                       |
+| head_kd              | F32  | 0.0  | 10.0   | 0.01 | 0.8     | Derivative gain deg/s -> command                       |
 | head_cmd_max         | F32  | 50.0 | 1000.0 | 5.0  | 400.0   | Absolute clamp on PID output (command units)           |
 | speed_zero_thresh    | U16  | 0    | 200    | 1    | 50      | Avg cmd below => treat as stationary                   |
 | speed_high_frac      | F32  | 0.0  | 1.0    | 0.01 | 0.80    | Fraction of full output considered "high speed"        |
@@ -115,6 +129,7 @@ Names correspond exactly to internal storage fields (snake_case). All parameters
 | motor_start_region   | U16  | 0    | 400    | 1    | 150     | Start region threshold                                 |
 | hdg_ext_timeout_ms   | U16  | 500  | 10000  | 100  | 3000    | External GPS heading freshness timeout (ms)            |
 | hdg_gps_blend        | F32  | 0.0  | 1.0    | 0.01 | 0.20    | Fraction of gyro->GPS error corrected per GPS sample   |
+| hdg_min_corr         | U16  | 0    | 500    | 5    | 180     | Minimum yaw correction outside deadband (cmd units)    |
 
 ### CFG GET
 

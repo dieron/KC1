@@ -38,6 +38,9 @@
 #ifndef HDG_GPS_BLEND
 #define HDG_GPS_BLEND 0.20f
 #endif
+#ifndef HDG_MIN_CORR
+#define HDG_MIN_CORR 180
+#endif
 #ifndef HEADING_DEADBAND_DEG
 #define HEADING_DEADBAND_DEG 5.0f
 #endif
@@ -133,7 +136,8 @@ const ConfigStore::ConfigData ConfigStore::_defaults = {
 	(uint16_t)MOTOR_START_REGION,
 	(uint8_t)HEADING_MODE,
 	(uint16_t)HDG_EXT_TIMEOUT_MS,
-	(float)HDG_GPS_BLEND};
+	(float)HDG_GPS_BLEND,
+	(uint16_t)HDG_MIN_CORR};
 bool ConfigStore::_dirty = false;
 
 // PROGMEM names
@@ -166,6 +170,7 @@ static const char n_motorStartRegion[] PROGMEM = "motor_start_region";
 static const char n_headingMode[] PROGMEM = "heading_mode";
 static const char n_hdgExtTimeoutMs[] PROGMEM = "hdg_ext_timeout_ms";
 static const char n_hdgGpsBlend[] PROGMEM = "hdg_gps_blend";
+static const char n_hdgMinCorr[] PROGMEM = "hdg_min_corr";
 
 const ConfigStore::Entry *ConfigStore::table()
 {
@@ -200,13 +205,14 @@ const ConfigStore::Entry *ConfigStore::table()
 		{(const __FlashStringHelper *)n_headingMode, PT_U8, &_data.headingMode, &_defaults.headingMode},
 		{(const __FlashStringHelper *)n_hdgExtTimeoutMs, PT_U16, &_data.hdgExtTimeoutMs, &_defaults.hdgExtTimeoutMs},
 		{(const __FlashStringHelper *)n_hdgGpsBlend, PT_FLOAT, &_data.hdgGpsBlend, &_defaults.hdgGpsBlend},
+		{(const __FlashStringHelper *)n_hdgMinCorr, PT_U16, &_data.hdgMinCorr, &_defaults.hdgMinCorr},
 	};
 	return entries;
 }
 
 size_t ConfigStore::tableSize()
 {
-	return 29; // keep in sync with entries above
+	return 30; // keep in sync with entries above
 }
 
 // ---------------- Metadata (schema) ----------------
@@ -240,6 +246,7 @@ static const char d_mregion[] PROGMEM = "Start region";
 static const char d_headmode[] PROGMEM = "0=FUSION 1=GYRO 2=GPS";
 static const char d_ext_timeout[] PROGMEM = "GPS heading timeout";
 static const char d_gps_blend[] PROGMEM = "GPS blend per sample";
+static const char d_min_corr[] PROGMEM = "Min correction outside deadband";
 
 // PROGMEM: 29 x 19 bytes (~550 B) that must not occupy RAM.
 static const ConfigStore::Meta kMeta[] PROGMEM = {
@@ -249,9 +256,9 @@ static const ConfigStore::Meta kMeta[] PROGMEM = {
 	{(const __FlashStringHelper *)n_motorExpoR, ConfigStore::PT_U16, 0, 1000, 1, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_expo},
 	{(const __FlashStringHelper *)n_headingHoldEn, ConfigStore::PT_U8, 0, 1, 1, (const __FlashStringHelper *)u_bool, (const __FlashStringHelper *)d_hold},
 	{(const __FlashStringHelper *)n_headingDeadband, ConfigStore::PT_FLOAT, 0.0f, 30.0f, 0.1f, (const __FlashStringHelper *)u_deg, (const __FlashStringHelper *)d_hdb},
-	{(const __FlashStringHelper *)n_headKp, ConfigStore::PT_FLOAT, 0.0f, 10.0f, 0.05f, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_pid},
+	{(const __FlashStringHelper *)n_headKp, ConfigStore::PT_FLOAT, 0.0f, 30.0f, 0.05f, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_pid},
 	{(const __FlashStringHelper *)n_headKi, ConfigStore::PT_FLOAT, 0.0f, 2.0f, 0.01f, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_pid},
-	{(const __FlashStringHelper *)n_headKd, ConfigStore::PT_FLOAT, 0.0f, 5.0f, 0.01f, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_pid},
+	{(const __FlashStringHelper *)n_headKd, ConfigStore::PT_FLOAT, 0.0f, 10.0f, 0.01f, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_pid},
 	{(const __FlashStringHelper *)n_headCmdMax, ConfigStore::PT_FLOAT, 50.0f, 1000.0f, 5.0f, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_cmdmax},
 	{(const __FlashStringHelper *)n_speedZeroThresh, ConfigStore::PT_U16, 0, 200, 1, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_zero},
 	{(const __FlashStringHelper *)n_speedHighFrac, ConfigStore::PT_FLOAT, 0.0f, 1.0f, 0.01f, (const __FlashStringHelper *)u_frac, (const __FlashStringHelper *)d_high},
@@ -272,6 +279,7 @@ static const ConfigStore::Meta kMeta[] PROGMEM = {
 	{(const __FlashStringHelper *)n_headingMode, ConfigStore::PT_U8, 0, 2, 1, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_headmode},
 	{(const __FlashStringHelper *)n_hdgExtTimeoutMs, ConfigStore::PT_U16, 500, 10000, 100, (const __FlashStringHelper *)u_ms, (const __FlashStringHelper *)d_ext_timeout},
 	{(const __FlashStringHelper *)n_hdgGpsBlend, ConfigStore::PT_FLOAT, 0.0f, 1.0f, 0.01f, (const __FlashStringHelper *)u_frac, (const __FlashStringHelper *)d_gps_blend},
+	{(const __FlashStringHelper *)n_hdgMinCorr, ConfigStore::PT_U16, 0, 500, 5, (const __FlashStringHelper *)u_none, (const __FlashStringHelper *)d_min_corr},
 };
 
 const ConfigStore::Meta *ConfigStore::metaTable() { return kMeta; }
@@ -320,7 +328,7 @@ bool ConfigStore::find(const char *name, Entry &out)
 
 // EEPROM layout: [0..3] signature 'K','C','1','C'  [4] version  [5..] ConfigData binary
 static const uint8_t CFG_SIGNATURE[4] = {'K', 'C', '1', 'C'};
-static const uint8_t CFG_VERSION = 5; // v5 (KC2): removed boost/compass-correction params, added hdg_ext_timeout_ms + hdg_gps_blend; loads defaults over v4
+static const uint8_t CFG_VERSION = 6; // v6 (KC2 PID v2): added hdg_min_corr; loads defaults over v5 (re-apply a bank after flashing)
 
 void ConfigStore::begin()
 {

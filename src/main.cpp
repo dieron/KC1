@@ -30,10 +30,10 @@
 #define KC1_VER_MINOR 5
 #endif
 #ifndef KC1_VER_PATCH
-#define KC1_VER_PATCH 0
+#define KC1_VER_PATCH 1
 #endif
 #ifndef KC1_VER_HOTFIX
-#define KC1_VER_HOTFIX 3
+#define KC1_VER_HOTFIX 0
 #endif
 
 // Stringify helpers
@@ -633,15 +633,12 @@ static float headingPidStep(float errDeg, float dtSec)
 	{
 		g_headErrInt *= 0.98f; // small bleed against windup
 	}
-	// When error is within half the deadband, bleed off integral quickly
-	if (fabsf(errDeg) <= (cfgHeadingDeadband() * 0.5f))
-	{
-		g_headErrInt *= 0.7f; // decay towards 0
-		if (fabsf(errDeg) < 0.2f)
-		{
-			g_headErrInt = 0.0f; // essentially aligned
-		}
-	}
+	// Inside the deadband the integral is KEPT: it is the steady trim that
+	// counters wind and asymmetric thrust. Dropping it here (as pre-0.5.1 code
+	// did) meant the boat resumed drifting the moment it reached the target.
+	// Only a very slow decay so an obsolete trim fades over ~30 s.
+	if (fabsf(errDeg) <= cfgHeadingDeadband())
+		g_headErrInt *= 0.9993f;
 	float Kp = cfgHeadKp();
 	float Ki = cfgHeadKi();
 	float Kd = cfgHeadKd();
@@ -740,14 +737,28 @@ static void applyHeadingHoldIfNeeded(int16_t &cmdL, int16_t &cmdR)
 	int16_t avgMag = (abs(cmdL) + abs(cmdR)) / 2;
 	float frac = avgMag / 1000.0f;
 
-	// Near-zero error handling: bleed integrator and RESTORE base outputs
+	// Inside the deadband: base outputs plus the INTEGRAL TRIM. P and D go quiet,
+	// but the trim keeps countering the steady disturbance (wind, motor asymmetry)
+	// so the boat doesn't resume drifting the moment it reaches the target.
 	if (aerr <= cfgHeadingDeadband())
 	{
-		// Run integrator decay via PID step with tiny dt to keep state consistent
-		(void)headingPidStep(err, dt);
-		// Restore original pre-correction outputs so Air setpoints are respected
+		(void)headingPidStep(err, dt); // keeps integrator/derivative state current
 		cmdL = baseL;
 		cmdR = baseR;
+		if (avgMag > (int16_t)cfgSpeedZeroThresh())
+		{
+			int16_t trim = (int16_t)g_pidI;
+			cmdL += trim;
+			cmdR -= trim;
+			if (cmdL > 1000)
+				cmdL = 1000;
+			else if (cmdL < -1000)
+				cmdL = -1000;
+			if (cmdR > 1000)
+				cmdR = 1000;
+			else if (cmdR < -1000)
+				cmdR = -1000;
+		}
 		g_frozenL = cmdL;
 		g_frozenR = cmdR;
 		return;
@@ -758,9 +769,18 @@ static void applyHeadingHoldIfNeeded(int16_t &cmdL, int16_t &cmdR)
 	// Use direct PID output now. Add configurable inversion later if needed.
 	//	yawCmdF = -yawCmdF;
 	int16_t yawCmd = (int16_t)yawCmdF;
-	// Avoid tiny bias from noise
-	if (abs((int)yawCmd) < 20)
-		yawCmd = 0;
+
+	// Decisive corrections: outside the deadband a weak nudge just prolongs the
+	// error (lake data: avg |output| 112 on a 600 base never converged), so
+	// enforce a minimum authority. The gyro D-term brakes the turn as the boat
+	// responds, so the impulse stays short instead of overshooting.
+	int16_t minCorr = (int16_t)ConfigStore::hdgMinCorr();
+	if (yawCmd == 0)
+		yawCmd = (err > 0) ? minCorr : -minCorr;
+	else if (yawCmd > 0 && yawCmd < minCorr)
+		yawCmd = minCorr;
+	else if (yawCmd < 0 && yawCmd > -minCorr)
+		yawCmd = -minCorr;
 
 	if (avgMag <= (int16_t)cfgSpeedZeroThresh())
 	{
