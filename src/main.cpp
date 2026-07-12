@@ -33,7 +33,7 @@
 #define KC1_VER_PATCH 0
 #endif
 #ifndef KC1_VER_HOTFIX
-#define KC1_VER_HOTFIX 2
+#define KC1_VER_HOTFIX 3
 #endif
 
 // Stringify helpers
@@ -341,6 +341,7 @@ static Adafruit_BNO055 g_bno = Adafruit_BNO055(55, 0x28);
 static bool g_bnoOk = false;
 static bool g_bnoInitAttempted = false; // BNO init is deferred out of setup() to the first armed loop
 static uint8_t g_bnoAddr = 0x28;		// detected I2C address (0x28 or 0x29)
+static uint8_t g_lastI2cErr = 0;		// last gyro-read I2C error (0 ok, 1-5 endTransmission code, 9 short read)
 static uint8_t g_bnoGyroCalib = 0;		// 0-3: gyroscope calibration level
 static uint32_t g_lastBnoReadMs = 0;	// track last successful read
 static uint16_t g_bnoReadFailures = 0;	// consecutive read failures
@@ -463,10 +464,18 @@ static bool readGyroRateZ(float &rateOut)
 		return false;
 	Wire.beginTransmission(g_bnoAddr);
 	Wire.write(0x18); // GYR_DATA_Z_LSB (page 0)
-	if (Wire.endTransmission(false) != 0)
+	uint8_t err = Wire.endTransmission(false);
+	if (err != 0)
+	{
+		g_lastI2cErr = err; // 2/3 = NACK, 5 = bus timeout (clock stretch too long)
 		return false;
+	}
 	if (Wire.requestFrom(g_bnoAddr, (uint8_t)2) != 2)
+	{
+		g_lastI2cErr = 9; // short read
 		return false;
+	}
+	g_lastI2cErr = 0;
 	int16_t raw = (int16_t)(Wire.read() | (Wire.read() << 8));
 	rateOut = raw / 16.0f; // 16 LSB per deg/s (dps units)
 	return true;
@@ -522,7 +531,7 @@ static void updateHeading(bool imuAllowed)
 	if (!readGyroRateZ(gyroRateZ))
 	{
 		g_bnoReadFailures++;
-		if (g_bnoReadFailures > 20)
+		if (g_bnoReadFailures > 100) // ~2 s of continuous failures at the 20 ms loop
 		{
 			// Sensor is gone: mark it dead and degrade to the GPS source. Never
 			// auto-reinit here - Adafruit begin() can hang forever on a wedged
@@ -1317,6 +1326,8 @@ static void processLine(char *line)
 			Serial.print(g_lastExtHeadingMs ? (long)(millis() - g_lastExtHeadingMs) : -1L);
 			Serial.print(F(" fails="));
 			Serial.print(g_bnoReadFailures);
+			Serial.print(F(" i2cerr="));
+			Serial.print(g_lastI2cErr);
 			float curH;
 			bool haveH = readHeadingDeg(curH);
 			if (haveH)
@@ -1726,7 +1737,10 @@ void setup()
 	// disarmed - which is when it is connected for tuning.
 	Wire.begin();
 	Wire.setClock(400000); // Use 400kHz I2C for better reliability
-	Wire.setWireTimeout(3000, true); // 3ms bus timeout, reset TWI on timeout
+	// Bus timeout so a wedged device can never hang the firmware. 25ms, not less:
+	// the BNO055 clock-stretches heavily (a known quirk), and a tighter timeout
+	// aborts legitimate reads, making a healthy sensor look dead.
+	Wire.setWireTimeout(25000, true);
 }
 
 static void maybeArmOrSwitchMode(const RcInputs &rc)
@@ -1895,7 +1909,9 @@ void loop()
 	// The sensor is brought up on the first armed loop, before hold can engage.
 	if (ConfigStore::headingHoldEnabled())
 	{
-		if (g_armed)
+		// heading_mode 2 (GPS raw) never touches the BNO055 at all - usable as a
+		// clean "disable the IMU" switch when the sensor is suspect.
+		if (g_armed && ConfigStore::headingMode() != 2)
 			initBnoIfNeeded();
 		updateHeading(g_armed);
 	}
