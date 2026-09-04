@@ -1138,17 +1138,18 @@ static void cmdCfgSet(char *name, char *valTok)
 		replyErr(F("bad number"));
 		return;
 	}
-	if (ConfigStore::set(name, (float)nv))
-	{
-		Serial.print(F("OK "));
-		Serial.print(name);
-		Serial.print(F("="));
-		Serial.println((float)nv, 4);
-	}
-	else
-	{
-		replyErr(F("set failed"));
-	}
+	// set() reports whether the value CHANGED; the parameter's existence was
+	// already validated above. Writing a value that is already stored is a
+	// successful no-op, not an error - reporting it as one made the app's
+	// bank-apply raise spurious "Set Failed" alerts. Echo the value actually
+	// stored, i.e. after clamping and step quantization.
+	(void)ConfigStore::set(name, (float)nv);
+	float stored = (float)nv;
+	(void)ConfigStore::get(name, stored);
+	Serial.print(F("OK "));
+	Serial.print(name);
+	Serial.print(F("="));
+	Serial.println(stored, 4);
 }
 
 static void cmdCfgReset()
