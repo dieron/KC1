@@ -30,7 +30,7 @@
 #define KC1_VER_MINOR 5
 #endif
 #ifndef KC1_VER_PATCH
-#define KC1_VER_PATCH 1
+#define KC1_VER_PATCH 2
 #endif
 #ifndef KC1_VER_HOTFIX
 #define KC1_VER_HOTFIX 0
@@ -347,8 +347,10 @@ static uint32_t g_lastBnoReadMs = 0;	// track last successful read
 static uint16_t g_bnoReadFailures = 0;	// consecutive read failures
 static bool g_headingHoldActive = false;
 static float g_headingTargetDeg = 0.0f; // 0..360
-static float g_headErrInt = 0.0f;
-static float g_headPrevErr = 0.0f;
+// Standing trim (command units): the steady yaw correction that keeps the boat
+// on course against a constant disturbance (trolling drag, wind, uneven thrust).
+// Learned from the corrections actually applied, held while on course.
+static float g_headTrim = 0.0f;
 static uint32_t g_headLastMs = 0;
 
 // Heading estimation state (updated once per loop by updateHeading())
@@ -574,12 +576,29 @@ static void updateHeading(bool imuAllowed)
 				g_headingTargetDeg = normalizeAngleDeg(g_headingTargetDeg + delta);
 			g_fusionAligned = true;
 		}
-		else if (g_extNewSample && fabsf(gyroRateZ) < 10.0f)
+		else if (g_extNewSample)
 		{
-			// Drift correction per new GPS sample; skipped mid-turn because the
-			// GPS course lags the bow while rotating.
-			g_gyroHeadingDeg = normalizeAngleDeg(
-				g_gyroHeadingDeg + shortestDiffDeg(g_extHeadingDeg, g_gyroHeadingDeg) * ConfigStore::hdgGpsBlend());
+			// A GPS course is a track over the last few metres, so it is a valid
+			// heading reference only while the boat runs straight. After a
+			// correction it must run on for a while before GPS can see the new
+			// course, so require several consecutive samples with almost no gyro
+			// heading change before blending. Lake data 2026-12-20: blending a
+			// stale course during a turn dragged the estimate back.
+			static float gyroAtGps = 0.0f;
+			static uint8_t straightSamples = 0;
+			if (fabsf(shortestDiffDeg(g_gyroHeadingDeg, gyroAtGps)) < 3.0f)
+			{
+				if (straightSamples < 250)
+					straightSamples++;
+			}
+			else
+			{
+				straightSamples = 0;
+			}
+			if (straightSamples >= 5)
+				g_gyroHeadingDeg = normalizeAngleDeg(
+					g_gyroHeadingDeg + shortestDiffDeg(g_extHeadingDeg, g_gyroHeadingDeg) * ConfigStore::hdgGpsBlend());
+			gyroAtGps = g_gyroHeadingDeg;
 		}
 		g_extNewSample = false;
 		g_headingSrc = HSRC_FUSION;
@@ -620,36 +639,10 @@ static float g_dFilt = 0.0f;
 static float g_dPrevSampleErr = 0.0f;
 static uint32_t g_dPrevSampleMs = 0;
 
-static float headingPidStep(float errDeg, float dtSec)
+// P and D terms of the heading controller, in command units. The standing trim
+// (the former integral term) is handled by the caller.
+static float headingPdStep(float errDeg)
 {
-	// Integrator with light decay to reduce residual bias
-	g_headErrInt += errDeg * dtSec;
-
-	// Simple anti-windup when output is (likely) saturated: if last output magnitude was near limit and
-	// new error is still large and of same sign, damp further integral growth.
-	float cmdMax = cfgHeadCmdMax();
-	float absPrev = fabsf(g_headPrevErr * cfgHeadKp()); // rough proxy before full term
-	if (absPrev > (cmdMax * 0.9f) && (errDeg * g_headPrevErr) > 0.0f)
-	{
-		g_headErrInt *= 0.98f; // small bleed against windup
-	}
-	// Inside the deadband the integral is KEPT: it is the steady trim that
-	// counters wind and asymmetric thrust. Dropping it here (as pre-0.5.1 code
-	// did) meant the boat resumed drifting the moment it reached the target.
-	// Only a very slow decay so an obsolete trim fades over ~30 s.
-	if (fabsf(errDeg) <= cfgHeadingDeadband())
-		g_headErrInt *= 0.9993f;
-	float Kp = cfgHeadKp();
-	float Ki = cfgHeadKi();
-	float Kd = cfgHeadKd();
-	float iMax = (Ki > 0.0f) ? (cmdMax / Ki) : 0.0f;
-	if (Ki > 0.0f)
-	{
-		if (g_headErrInt > iMax)
-			g_headErrInt = iMax;
-		else if (g_headErrInt < -iMax)
-			g_headErrInt = -iMax;
-	}
 	// Derivative on measurement: the gyro rate is smooth at 50 Hz and immune to
 	// target steps and to the stepwise external GPS heading. d(err)/dt = -d(heading)/dt.
 	float d;
@@ -682,17 +675,9 @@ static float headingPidStep(float errDeg, float dtSec)
 		}
 		d = g_dFilt;
 	}
-	g_headPrevErr = errDeg;
-	g_pidP = Kp * errDeg;
-	g_pidI = Ki * g_headErrInt;
-	g_pidD = Kd * d;
-	float out = g_pidP + g_pidI + g_pidD;
-	if (out > cmdMax)
-		out = cmdMax;
-	else if (out < -cmdMax)
-		out = -cmdMax;
-	g_pidOut = out;
-	return out;
+	g_pidP = cfgHeadKp() * errDeg;
+	g_pidD = cfgHeadKd() * d;
+	return g_pidP + g_pidD;
 }
 
 // Last outputs applied while holding; reused to freeze the motors (boat keeps
@@ -704,9 +689,6 @@ static void applyHeadingHoldIfNeeded(int16_t &cmdL, int16_t &cmdR)
 {
 	if (!g_headingHoldActive)
 		return;
-	// Preserve base (pre-correction) commands so we can restore them when error is small
-	int16_t baseL = cmdL;
-	int16_t baseR = cmdR;
 	float heading;
 	if (!readHeadingDeg(heading))
 	{
@@ -737,67 +719,79 @@ static void applyHeadingHoldIfNeeded(int16_t &cmdL, int16_t &cmdR)
 	int16_t avgMag = (abs(cmdL) + abs(cmdR)) / 2;
 	float frac = avgMag / 1000.0f;
 
-	// Inside the deadband: base outputs plus the INTEGRAL TRIM. P and D go quiet,
-	// but the trim keeps countering the steady disturbance (wind, motor asymmetry)
-	// so the boat doesn't resume drifting the moment it reaches the target.
-	if (aerr <= cfgHeadingDeadband())
+	bool moving = avgMag > (int16_t)cfgSpeedZeroThresh();
+	float cmdMax = cfgHeadCmdMax();
+	float db = cfgHeadingDeadband();
+	// Hysteresis: a correction starts when the error leaves the deadband and runs
+	// until the boat is back within half of it, so it ends near the middle of the
+	// band instead of parking (and chattering) at its edge.
+	static bool correcting = false;
+	if (aerr > db)
+		correcting = true;
+	else if (aerr < db * 0.5f)
+		correcting = false;
+	// corr = the active correction on top of the standing trim.
+	float corr = headingPdStep(err); // also keeps the derivative state current
+	if (!correcting)
 	{
-		(void)headingPidStep(err, dt); // keeps integrator/derivative state current
-		cmdL = baseL;
-		cmdR = baseR;
-		if (avgMag > (int16_t)cfgSpeedZeroThresh())
-		{
-			int16_t trim = (int16_t)g_pidI;
-			cmdL += trim;
-			cmdR -= trim;
-			if (cmdL > 1000)
-				cmdL = 1000;
-			else if (cmdL < -1000)
-				cmdL = -1000;
-			if (cmdR > 1000)
-				cmdR = 1000;
-			else if (cmdR < -1000)
-				cmdR = -1000;
-		}
-		g_frozenL = cmdL;
-		g_frozenR = cmdR;
-		return;
+		// On course: P and D go quiet, only the standing trim keeps acting.
+		corr = 0.0f;
 	}
-
-	float yawCmdF = headingPidStep(err, dt);
-	// Previously inverted (yawCmdF = -yawCmdF;) but behavior was opposite in field.
-	// Use direct PID output now. Add configurable inversion later if needed.
-	//	yawCmdF = -yawCmdF;
-	int16_t yawCmd = (int16_t)yawCmdF;
-
-	// Decisive corrections: outside the deadband a weak nudge just prolongs the
-	// error (lake data: avg |output| 112 on a 600 base never converged), so
-	// enforce a minimum authority. The gyro D-term brakes the turn as the boat
-	// responds, so the impulse stays short instead of overshooting.
-	int16_t minCorr = (int16_t)ConfigStore::hdgMinCorr();
-	if (yawCmd == 0)
-		yawCmd = (err > 0) ? minCorr : -minCorr;
-	else if (yawCmd > 0 && yawCmd < minCorr)
-		yawCmd = minCorr;
-	else if (yawCmd < 0 && yawCmd > -minCorr)
-		yawCmd = -minCorr;
-
-	if (avgMag <= (int16_t)cfgSpeedZeroThresh())
+	else
 	{
-		int16_t spinMag = abs(yawCmd);
-		if (spinMag < cfgSpinCmdMin())
-			spinMag = cfgSpinCmdMin();
-		if (spinMag > cfgSpinCmdMax())
-			spinMag = cfgSpinCmdMax();
-		if (yawCmd > 0)
+		// Decisive corrections: outside the deadband a weak nudge just prolongs
+		// the error, so enforce a minimum authority; the gyro D-term brakes the
+		// turn. Not on raw GPS heading, which lags (and can be held by the
+		// receiver at low speed) - a forced push there overshoots badly.
+		float minCorr = (g_headingSrc == HSRC_GPS) ? 0.0f : (float)ConfigStore::hdgMinCorr();
+		if (fabsf(corr) < minCorr)
+			corr = ((corr != 0.0f ? corr : err) > 0.0f) ? minCorr : -minCorr;
+
+		// Learn the standing trim from the corrections actually needed: when they
+		// keep coming from the same side (trolling, wind), their running sum is
+		// the missing steady offset. head_ki is the learning rate in 1/s. Learn
+		// only while actually outside the deadband (so the step shrinks as the
+		// trim gets close and it converges instead of hunting), under way, and
+		// holding rather than making a big turn or spinning in place.
+		if (moving && aerr > db && aerr < 20.0f)
 		{
-			cmdL = spinMag;
-			cmdR = -spinMag;
+			g_headTrim += corr * cfgHeadKi() * (dt > 0.2f ? 0.2f : dt);
+			if (g_headTrim > cmdMax)
+				g_headTrim = cmdMax;
+			else if (g_headTrim < -cmdMax)
+				g_headTrim = -cmdMax;
 		}
-		else
+	}
+	float yawF = corr + g_headTrim;
+	if (yawF > cmdMax)
+		yawF = cmdMax;
+	else if (yawF < -cmdMax)
+		yawF = -cmdMax;
+	g_pidI = g_headTrim;
+	g_pidOut = yawF;
+	int16_t yawCmd = (int16_t)yawF;
+
+	if (!moving)
+	{
+		// Stationary: spin in place toward the target, only while off course
+		// (the trim is meaningless without way on).
+		if (corr != 0.0f)
 		{
-			cmdL = -spinMag;
-			cmdR = spinMag;
+			int16_t spinMag = abs((int16_t)corr);
+			if (spinMag < cfgSpinCmdMin())
+				spinMag = cfgSpinCmdMin();
+			if (spinMag > cfgSpinCmdMax())
+				spinMag = cfgSpinCmdMax();
+			if (corr > 0.0f)
+			{
+				cmdL = spinMag;
+				cmdR = -spinMag;
+			}
+			else
+			{
+				cmdL = -spinMag;
+				cmdR = spinMag;
+			}
 		}
 	}
 	else if (frac >= cfgSpeedHighFrac())
@@ -1502,8 +1496,7 @@ static void processLine(char *line)
 			{
 				g_headingTargetDeg = h;
 				g_headingHoldActive = true;
-				g_headErrInt = 0.0f;
-				g_headPrevErr = 0.0f;
+				g_headTrim = 0.0f; // each engage re-learns the standing trim
 				g_headLastMs = millis();
 				g_mode = MODE_HEADING;
 				Serial.print(F("HEAD MODE ON tgt="));
@@ -1550,7 +1543,8 @@ static void processLine(char *line)
 			while (deg < 0.0)
 				deg += 360.0;
 			g_headingTargetDeg = (float)deg;
-			g_headErrInt = 0.0f; // reset integrator when externally changed
+			// The standing trim is kept: a new target does not change what is
+			// dragging the boat off course.
 			Serial.print(F("HEAD TARGET="));
 			Serial.println(g_headingTargetDeg, 2);
 			return;
@@ -1873,8 +1867,7 @@ static void maybeArmOrSwitchMode(const RcInputs &rc)
 			if (readHeadingDeg(h))
 			{
 				g_headingTargetDeg = h;
-				g_headErrInt = 0.0f;
-				g_headPrevErr = 0.0f;
+				g_headTrim = 0.0f; // each engage re-learns the standing trim
 				g_headLastMs = millis();
 				// Capture existing forward speed when entering heading mode from RC toggle
 				int16_t baseSpeed = 0;

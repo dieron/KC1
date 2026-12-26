@@ -1,5 +1,32 @@
 # KC1 Serial Configuration & Telemetry API (v3 / KC2)
 
+## Changed in 0.5.2.0 (learned trim, straight-run GPS blending)
+
+From the 2026-12-20 lake log. No parameters were added or removed and the
+EEPROM layout is unchanged, so flashing keeps the stored configuration.
+
+- **Standing trim is learned from the corrections actually applied.** `head_ki`
+  is now the learning rate in 1/s (default 0.05): while a correction is running
+  outside the deadband, the trim moves by `correction x head_ki` per second.
+  If corrections keep coming from the same side (trolling, wind, uneven
+  thrust), the trim converges on the steady offset that makes them
+  unnecessary. The old integral reached about 10 command units after two
+  minutes where about 150 were needed. The trim is held while on course, kept
+  across `HEAD SET` and target nudges, and reset to zero by `HEAD ON`.
+  It is still reported as `i=` in `TELEM HEADING` and the `HDG` stream.
+- **Correction hysteresis.** A correction starts when the error leaves
+  `heading_deadband_deg` and runs until the error is under half of it, so it
+  ends near the middle of the band instead of at its edge.
+- **GPS is blended into the gyro heading only while running straight**: five
+  consecutive GPS samples with under 3 degrees of gyro heading change between
+  them. A GPS course is a track over the last few metres, so after a correction
+  the boat has to run on before GPS can show the new course. (Was: skipped only
+  above 10 deg/s of turn rate.)
+- **No forced minimum correction on raw GPS heading** (`src=2`): `hdg_min_corr`
+  applies to the gyro-based sources only. Raw GPS lags, and phone receivers hold
+  their course at low speed, so a forced push there overshoots.
+- `y=` now reports the yaw command actually applied (correction plus trim).
+
 ## Changed in 0.5.1.0 (PID v2)
 
 - New `hdg_min_corr` (U16, 0-500, default 180): outside the deadband the yaw
@@ -108,7 +135,7 @@ Names correspond exactly to internal storage fields (snake_case). All parameters
 | heading_mode         | U8   | 0    | 2      | 1    | 0       | 0=FUSION (gyro+GPS), 1=GYRO only, 2=GPS raw            |
 | heading_deadband_deg | F32  | 0.0  | 30.0   | 0.1  | 5.0     | Error band disabling corrections / bleeding integrator |
 | head_kp              | F32  | 0.0  | 30.0   | 0.05 | 3.5     | Proportional gain deg -> command units                 |
-| head_ki              | F32  | 0.0  | 2.0    | 0.01 | 0.05    | Integral gain deg\*s -> command                        |
+| head_ki              | F32  | 0.0  | 2.0    | 0.01 | 0.05    | Standing-trim learning rate (1/s)                      |
 | head_kd              | F32  | 0.0  | 10.0   | 0.01 | 0.8     | Derivative gain deg/s -> command                       |
 | head_cmd_max         | F32  | 50.0 | 1000.0 | 5.0  | 400.0   | Absolute clamp on PID output (command units)           |
 | speed_zero_thresh    | U16  | 0    | 200    | 1    | 50      | Avg cmd below => treat as stationary                   |
@@ -156,7 +183,7 @@ Value is automatically clamped to schema min/max bounds and quantized to step in
 
 The magnetometer is never used (too disturbed by motor current). Set via `CFG SET heading_mode <0|1|2>`:
 
-- **Mode 0 (FUSION, default)**: BNO055 gyro is integrated at 50 Hz for a smooth, fast heading. Each fresh external GPS course (`HDGEXT`) pulls the gyro heading toward it by `hdg_gps_blend` (default 20% of the difference per sample), removing gyro drift. Blending is skipped while turning faster than 10°/s because the GPS course lags the bow. On the first GPS fix the gyro heading snaps to the GPS course; if hold is active the target is shifted by the same delta so motors don't jump.
+- **Mode 0 (FUSION, default)**: BNO055 gyro is integrated at 50 Hz for a smooth, fast heading. Each fresh external GPS course (`HDGEXT`) pulls the gyro heading toward it by `hdg_gps_blend` (default 20% of the difference per sample), removing gyro drift. Blending happens only while running straight (five consecutive GPS samples with under 3° of gyro heading change between them), because a GPS course lags the bow and needs some distance travelled to show a new course. On the first GPS fix the gyro heading snaps to the GPS course; if hold is active the target is shifted by the same delta so motors don't jump.
 - **Mode 1 (GYRO)**: Gyro integration only. Immune to everything but drifts ~1-2°/min. External heading is ignored for fusion (still used as fallback if the gyro dies).
 - **Mode 2 (GPS)**: Raw external heading only, held between ~1 Hz updates. Mostly for A/B testing and BNO-less operation.
 
